@@ -78,8 +78,6 @@ private:
     std::vector<Qwen4Blocks> blocks{};
     Qwen4LaneBlocks laneBlocks{};
     std::span<const uint32_t> indexOffsets{};
-    uint32_t rangeFirst = 0;
-    uint32_t rangeEnd = 0;
   };
   // The family's prefill layers. The streams start as the embedding's rows;
   // every MoE adds its rows to zeros into the branch the next mix adds to the
@@ -110,11 +108,11 @@ private:
   ops::PreparedInput addMix(PrefillStep &step, const Qwen4HyperWeights &hyper, metal::MetalBuffer output,
                             Mix mix, const ops::Projection *next = nullptr) const;
   // Whether layer application `index`'s FFN output joins the streams in the
-  // norm of the mix after it (Mix::Combine), as a mixer's always does,
-  // within one layer range (or ending at the last layer). The next
-  // application's PLE or loop and the draft's stream mean read the streams
-  // before that mix, so their layers still combine on their own.
-  [[nodiscard]] bool defersCombine(const PrefillStep &step, uint32_t index) const;
+  // norm of the mix after it (Mix::Combine), as a mixer's always does.
+  // The streams, injection weights and branch (Hidden0) all belong to
+  // the chunk across passes. The next application's PLE or loop and
+  // the draft's stream mean still need the streams before that mix.
+  [[nodiscard]] bool defersCombine(uint32_t index) const;
   // The QSA of the attention layer the step reaches next: the indexer's
   // projections of the step's rows; a prompt sequence's blocks its rows
   // complete into its index and its pending keys after them, or a verify

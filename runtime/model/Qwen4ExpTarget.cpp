@@ -145,8 +145,6 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
     PrefillStep &step = steps[index];
     planAttention(step);
     step.indexOffsets = offsets;
-    step.rangeFirst = layers.first;
-    step.rangeEnd = layers.end;
     if (!step.buffers.layerScratch) throw std::logic_error("missing Qwen4 layer scratch");
     if (const QwenTargetDecodeBuffers *d = step.decode) {
       // A decode step's inputs are its lanes' (prepareVerifyLane,
@@ -225,10 +223,7 @@ bool Qwen4ExpTarget::attends(uint32_t index) const {
   return std::holds_alternative<QwenAttentionWeights>(applications_[index]->mixer);
 }
 
-bool Qwen4ExpTarget::defersCombine(const PrefillStep &step, uint32_t index) const {
-  if (!step.decode && (index < step.rangeFirst ||
-                       (index + 1 >= step.rangeEnd && step.rangeEnd != applications_.size())))
-    return false;
+bool Qwen4ExpTarget::defersCombine(uint32_t index) const {
   const bool next = index + 1 < applications_.size();
   const bool readsStreams = next && (applications_[index + 1]->ple || loops(index + 1));
   return !readsStreams && (geometry_.draftReadsNextMix || !geometry_.captureSlot(index));
@@ -282,7 +277,7 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
   }
   std::visit(
       [&](const auto &mixer) {
-        const Mix mix = index && defersCombine(step, index - 1) ? Mix::Combine : Mix::Plain;
+        const Mix mix = index && defersCombine(index - 1) ? Mix::Combine : Mix::Plain;
         const ops::PreparedInput input = addMix(step, layer.mixerHyper, b.normalized, mix, &mixer.inputProjection);
         // A family whose drafts read the next layer's mix (draftReadsNextMix)
         // captures the previous layer's id from the rows this mix wrote,
@@ -383,7 +378,7 @@ void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const 
     ops::lora::replaceSharedOutput(step.graph, step.ffn, *step.moe);
   }
   ops::MoE::addCombine(step.graph, step.ffn, *step.moe);
-  if (!defersCombine(step, index))
+  if (!defersCombine(index))
     ops::HyperConnection::addCombine(step.graph, h.streams, h.branch, h.weights, hyperShape(geometry_), step.rows);
   // The draft reads a decode step's every row of the layers it captures: the
   // mean of their streams, unless it reads the next layer's mix
@@ -403,7 +398,7 @@ void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const 
 // A decode step's head reads every row of the final mix, which takes the
 // table the head's plan reads where it runs in one pass (addHead).
 metal::MetalBuffer Qwen4ExpTarget::addPrefillEnd(PrefillStep &step) const {
-  const Mix mix = defersCombine(step, geometry_.layers - 1) ? Mix::Combine : Mix::Plain;
+  const Mix mix = defersCombine(geometry_.layers - 1) ? Mix::Combine : Mix::Plain;
   if (const QwenTargetDecodeBuffers *d = step.decode) {
     const ops::Projection *head = step.rows <= ops::kMaximumDecodeTileRows ? &vocabularyProjection() : nullptr;
     addHead(step.graph, linear(step), d->finalHidden, d->logits, step.rows, step.buffers.linearScratch,
