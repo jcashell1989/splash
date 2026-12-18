@@ -2732,10 +2732,12 @@ waiting. A change in the request can make them useful again.
 
 **Expert reuse** (`ExpertStore::Impl::route`). All experts of a load
 that are already resident are pinned before the load claims slots for
-its misses. At capacity, decode samples up to 64 consecutive slots from
-a moving cursor. Reuse decays by half in 128 passes over the blocks.
-Each doubling of the recent count plus one is worth two more passes,
-and a block due later in the pass gets up to four passes less credit.
+its misses. At capacity, decode samples up to 512 consecutive slots
+from a moving cursor. Reuse decays by half in 128 passes over the blocks.
+Each doubling of the recent count plus one is worth five more passes.
+A decode hit gets a quarter pass less credit per pass since the previous
+hit, up to eight passes less. A block due later in the pass gets up to
+four passes less credit.
 A short prompt considers up to 256 slots, choosing the most distant
 block first. Once the prompt routes more times than a block has experts,
 each expert's count is weighted by its share of routes, up to a full

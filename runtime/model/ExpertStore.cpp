@@ -325,7 +325,8 @@ struct ExpertStore::Impl {
   };
   // Reuse follows the expert across eviction and compaction. In units
   // of one pass over the blocks, each doubling of the recent count
-  // buys two more passes. A long prompt starts a new history.
+  // buys five more passes. In decode, discount a hit that followed
+  // a long gap. A long prompt starts a new history.
   struct Reuse final {
     double last = 0, count = 0, priority = 0;
     // How often an absent expert predicted for this block was routed.
@@ -341,9 +342,10 @@ struct ExpertStore::Impl {
       ++guesses;
       useful += hit;
     }
-    void record(double pass, double weight, bool restart) {
+    void record(double pass, double weight, bool restart, LoadUse use) {
       count = weight + (restart ? 0 : count * std::exp2((last - pass) / 128));
-      priority = pass + 2 * std::log2(weight * (1 + count));
+      const double gap = last && use == LoadUse::Decode ? std::min(8.0, (pass - last) / 4) : 0;
+      priority = pass + 5 * std::log2(weight * (1 + count)) - gap;
       last = pass;
     }
   };
@@ -622,7 +624,7 @@ void ExpertStore::Impl::preferColdSlot(Size &size, uint32_t index, LoadUse use) 
   const double distanceCost = prefill ? 0 : 4.0 / count;
   uint32_t victim = kNoSlot, farthest = 0;
   double lowest = std::numeric_limits<double>::max();
-  for (uint32_t i = 0; i < std::min(held, prefill ? 256U : 64U); ++i) {
+  for (uint32_t i = 0; i < std::min(held, prefill ? 256U : 512U); ++i) {
     if (size.hand >= held) size.hand = 0;
     const uint32_t slot = size.hand++;
     if (size.recycling.pinned(slot, serial)) continue;
@@ -678,7 +680,7 @@ void ExpertStore::Impl::route(uint32_t index, std::span<const std::span<const Mo
       // those routes instead of giving each a whole decode hit.
       const double weight =
           mixed ? std::min(1.0, double(std::max(1U, routeCounts[expert])) * shape.experts / (4.0 * routes)) : 1.0;
-      block.reuse[expert].record(pass, weight, chunk && mixed);
+      block.reuse[expert].record(pass, weight, chunk && mixed, loadUse);
       if (const uint32_t slot = block.slot[expert]; slot != kNoSlot) {
         size.recycling.touch(slot, serial, scan(expert));
         loadTable[expert] = slot;
