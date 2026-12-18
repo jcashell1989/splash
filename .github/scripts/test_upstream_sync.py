@@ -51,15 +51,50 @@ class VerdictTests(unittest.TestCase):
         commits = [make_commit("Add Mistral docs", ("docs/models.md",))]
         verdict, _ = us.decide_verdict(
             commits=commits,
-            new_releases=[{"tag_name": "1.8.3", "body": "Mistral docs update"}],
+            new_releases=[{"tag_name": "1.8.3", "body": "Fixed typo in Mistral docs"}],
             new_tags=["1.8.3"],
         )
         self.assertEqual(verdict, "OPTIONAL UPDATE")
 
+    def test_release_notes_match_dflash2_and_expert_streaming(self) -> None:
+        self.assertIsNotNone(us.RELEASE_HOT_RE.search("Run Qwen with DFlash2 and optional expert streaming from SSD."))
+
     def test_untagged_high_impact_fix_recommends_update(self) -> None:
-        commits = [make_commit("Fix ExpertStore crash under memory pressure", ("runtime/model/ExpertStore.cpp",))]
-        verdict, _ = us.decide_verdict(commits=commits, new_releases=[], new_tags=[])
+        commits = [
+            make_commit("Refactor Qwen4 helper", ("runtime/model/Qwen4Steps.cpp",), sha="a" * 40),
+            make_commit("Fix VisionLoader crash", ("runtime/model/VisionLoader.cpp",), sha="b" * 40),
+        ]
+        verdict, reasons = us.decide_verdict(commits=commits, new_releases=[], new_tags=[])
         self.assertEqual(verdict, "UPDATE RECOMMENDED")
+        # Should report only the category touched by the fix commit, not unrelated high commits.
+        self.assertTrue(any("Streamed experts / memory / vision" in r for r in reasons))
+        self.assertFalse(any("Qwen4 / Looped" in r for r in reasons))
+
+    def test_fix_count_not_double_counted_across_high_and_medium(self) -> None:
+        commits = [make_commit("Fix MemoryLedger leak", ("runtime/engine/MemoryLedger.cpp",), sha="c" * 40)]
+        verdict, reasons = us.decide_verdict(
+            commits=commits,
+            new_releases=[{"tag_name": "1.8.3", "body": ""}],
+            new_tags=["1.8.3"],
+        )
+        self.assertEqual(verdict, "UPDATE RECOMMENDED")
+        self.assertTrue(any("Includes 1 fix/stability commit(s)." in r for r in reasons))
+
+    def test_path_classification_vision_fork_and_exact_splash(self) -> None:
+        for path in (
+            "runtime/model/QwenVision.cpp",
+            "runtime/model/VisionLoader.cpp",
+            "runtime/model/ElasticPool.hpp",
+            "runtime/model/DFlashDraft.cpp",
+            "runtime/engine/WeightResidency.cpp",
+        ):
+            high, _ = us.classify_paths((path,))
+            self.assertTrue(high, f"Expected {path} to be high-impact")
+
+        _, med_exact = us.classify_paths(("splash",))
+        self.assertIn("Installer / CLI", med_exact)
+        _, med_other = us.classify_paths(("splash_notes.md",))
+        self.assertEqual(med_other, ())
 
     def test_untagged_high_impact_feature_is_optional(self) -> None:
         commits = [make_commit("Refactor Qwen4 attention helper", ("runtime/model/Qwen4Steps.cpp",))]
@@ -77,6 +112,12 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual(us.parse_semver("v2.10.3"), (2, 10, 3))
         self.assertIsNone(us.parse_semver("nightly-2026"))
 
+    def test_escape_issue_refs_and_demote_headings(self) -> None:
+        self.assertEqual(us.escape_issue_refs("Fix crash (#1241) and #42"), "Fix crash (`#1241`) and `#42`")
+        trimmed = us.trim_release_body("## Highlights\n- Item\n## Upgrade\nIgnore me")
+        self.assertIn("#### Highlights", trimmed)
+        self.assertNotIn("Ignore me", trimmed)
+
 
 class GitAnalyzeTests(unittest.TestCase):
     def _git(self, repo: Path, *args: str) -> None:
@@ -87,7 +128,7 @@ class GitAnalyzeTests(unittest.TestCase):
             text=True,
         )
 
-    def test_clean_and_conflicting_merge_detection(self) -> None:
+    def test_clean_conflicting_and_merge_commit_detection(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
             self._git(repo, "init", "-b", "main")
@@ -110,7 +151,7 @@ class GitAnalyzeTests(unittest.TestCase):
             # Upstream adds a clean docs commit first
             self._git(repo, "checkout", "main")
             (repo / "docs/models.md").write_text("base\nupdated\n")
-            self._git(repo, "commit", "-am", "Update docs")
+            self._git(repo, "commit", "-am", "Update docs (#1300)")
 
             report_clean = us.analyze(
                 repo=repo,
@@ -125,10 +166,22 @@ class GitAnalyzeTests(unittest.TestCase):
             self.assertEqual(report_clean["conflict_files"], [])
             self.assertEqual(report_clean["verdict"], "WAIT")
             self.assertEqual(report_clean["base_tag"], "1.8.2")
+            self.assertIn("`#1300`", report_clean["pr_body"])
+            self.assertNotIn("(#1300)", report_clean["pr_body"])
 
-            # Now upstream also modifies ExpertStore.cpp and cuts tag 1.8.3 -> conflict + UPDATE RECOMMENDED
+            # Upstream merges a feature branch modifying ExpertStore.cpp via a real merge commit
+            self._git(repo, "checkout", "-b", "feat-fix")
             (repo / "runtime/model/ExpertStore.cpp").write_text("int x = 99;\n")
             self._git(repo, "commit", "-am", "Fix ExpertStore stall")
+            self._git(repo, "checkout", "main")
+            self._git(
+                repo,
+                "merge",
+                "--no-ff",
+                "feat-fix",
+                "-m",
+                "Merge pull request #1350 from incoai/feat-fix\n\nFix ExpertStore stall",
+            )
             self._git(repo, "tag", "1.8.3")
 
             report_conflict = us.analyze(
@@ -145,6 +198,11 @@ class GitAnalyzeTests(unittest.TestCase):
             self.assertEqual(report_conflict["overlap_files"], ["runtime/model/ExpertStore.cpp"])
             self.assertEqual(report_conflict["new_tags"], ["1.8.3"])
             self.assertEqual(report_conflict["verdict"], "UPDATE RECOMMENDED")
+            # Merge commit's touched file must be detected and classified!
+            merge_commit = report_conflict["commits"][-1]
+            self.assertIn("runtime/model/ExpertStore.cpp", merge_commit["files"])
+            self.assertIn("Streamed experts / memory / vision", merge_commit["high_categories"])
+            self.assertTrue(merge_commit["is_fix"])
             self.assertIn("upstream-release", report_conflict["pr_labels"])
             self.assertIn("workmac-update-recommended", report_conflict["pr_labels"])
             self.assertIn("merge-conflicts", report_conflict["pr_labels"])

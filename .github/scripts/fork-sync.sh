@@ -8,6 +8,11 @@
 
 set -euo pipefail
 
+if [[ $# -gt 1 ]]; then
+  echo "Usage: $0 [status|sync|build]" >&2
+  exit 2
+fi
+
 MODE="${1:-status}"
 if [[ "$MODE" != "status" && "$MODE" != "sync" && "$MODE" != "build" ]]; then
   echo "Usage: $0 [status|sync|build]" >&2
@@ -26,7 +31,7 @@ echo "==> Fetching upstream and origin..."
 git fetch upstream main --tags
 git fetch origin --prune
 
-echo "==> Analyzing upstream/main against custom..."
+echo "==> Analyzing upstream/main against origin/custom..."
 python3 .github/scripts/upstream_sync.py \
   --repo "$REPO_ROOT" \
   --custom-ref origin/custom \
@@ -41,15 +46,28 @@ if [[ -n "$(git status --porcelain)" ]]; then
   exit 1
 fi
 
-echo "==> Fast-forwarding local and origin main to upstream/main..."
-git branch -f main upstream/main
-git push origin main:main
-git push origin --tags
-
-echo "==> Updating custom and merging upstream/main..."
+echo "==> Checking out and fast-forwarding custom..."
 git checkout custom
 git pull --ff-only origin custom
 
+echo "==> Fast-forwarding main mirror to upstream/main..."
+if git show-ref --verify --quiet refs/heads/main; then
+  if ! git merge-base --is-ancestor main upstream/main; then
+    echo "Local 'main' has diverged from upstream/main; refusing to overwrite." >&2
+    exit 1
+  fi
+fi
+git branch -f main upstream/main
+git push origin upstream/main:refs/heads/main
+
+EXISTING_TAGS="$(git ls-remote --tags origin | awk '{print $2}' | sed 's#^refs/tags/##; s#\^{}$##' | sort -u)"
+for tag in $(git tag --merged upstream/main | grep -E '^v?[0-9]+\.[0-9]+(\.[0-9]+)?$' || true); do
+  if ! printf '%s\n' "$EXISTING_TAGS" | grep -Fxq "$tag"; then
+    git push origin "refs/tags/${tag}"
+  fi
+done
+
+echo "==> Merging upstream/main into custom..."
 AHEAD="$(git rev-list --count custom..upstream/main)"
 if [[ "$AHEAD" -eq 0 ]]; then
   echo "custom is already up to date with upstream/main."

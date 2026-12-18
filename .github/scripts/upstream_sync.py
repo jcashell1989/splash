@@ -2,7 +2,7 @@
 """Analyze upstream incoai/splash changes against the fork's custom branch.
 
 Computes:
-- Commits and semver release tags in upstream_ref not yet merged into custom_ref
+- First-parent commits and semver release tags in upstream_ref not yet merged into custom_ref
 - Clean merge vs. conflict preview via `git merge-tree --write-tree`
 - Files touched by both the fork and upstream since the merge base
 - A clear WorkMac update verdict (`UPDATE RECOMMENDED`, `OPTIONAL UPDATE`, or `WAIT`)
@@ -30,60 +30,92 @@ FIX_KEYWORD_RE = re.compile(
     re.IGNORECASE,
 )
 RELEASE_HOT_RE = re.compile(
-    r"\b(qwen4|loop|looped|nvfp4|dflash|expert\s+stream|streamed\s+expert|"
-    r"memory\s+pressure|vision|m5|metal)\b",
+    r"\b(qwen4|loop|looped|nvfp4|dflash2?|expert\s+stream(?:ing|ed)?|"
+    r"streamed\s+experts?|memory\s+pressure|vision|m5|metal)\b",
     re.IGNORECASE,
 )
+ISSUE_REF_RE = re.compile(r"(?<![A-Za-z0-9/`])#(\d+)\b")
 
 FORK_INFRA_PREFIXES = (
     ".github/workflows/upstream-sync.yml",
     ".github/scripts/",
 )
 
-HIGH_IMPACT_RULES: list[tuple[str, tuple[str, ...]]] = [
-    (
-        "Qwen4 / Looped",
-        (
+
+@dataclass(frozen=True)
+class PathRule:
+    label: str
+    prefixes: tuple[str, ...] = ()
+    exact: tuple[str, ...] = ()
+
+    def matches(self, path: str) -> bool:
+        if path in self.exact:
+            return True
+        return any(path.startswith(prefix) for prefix in self.prefixes)
+
+
+HIGH_IMPACT_RULES: tuple[PathRule, ...] = (
+    PathRule(
+        label="Qwen4 / Looped / DFlash2",
+        prefixes=(
             "runtime/model/Qwen4",
+            "runtime/model/QwenTarget",
+            "runtime/model/QwenState",
             "runtime/model/LayerLoop",
+            "runtime/model/DFlashDraft",
             "runtime/ops/HyperConnection",
             "runtime/metal/kernels/shared/loop_adapter",
         ),
     ),
-    (
-        "Streamed experts / memory / vision",
-        (
+    PathRule(
+        label="Streamed experts / memory / vision",
+        prefixes=(
             "runtime/model/ExpertStore",
+            "runtime/model/ExpertChunkLayout",
+            "runtime/model/ElasticPool",
             "runtime/model/SlotRecycler",
             "runtime/model/SsdReaders",
-            "runtime/model/WeightImages",
-            "runtime/model/RuntimeArenas",
-            "runtime/model/Runtime.cpp",
-            "runtime/model/Runtime.hpp",
+            "runtime/model/ModelPools",
             "runtime/model/ModelFactory",
             "runtime/model/ModelSizing",
             "runtime/model/SparseRowStore",
+            "runtime/model/WeightImages",
+            "runtime/model/WeightMemory",
+            "runtime/model/WeightLayout",
+            "runtime/model/WeightStore",
+            "runtime/model/WeightSource",
+            "runtime/model/RuntimeArenas",
+            "runtime/model/QwenVision",
+            "runtime/model/VisionLoader",
+            "runtime/model/VisionPreparation",
             "runtime/engine/StreamedMemoryPlan",
             "runtime/engine/Memory",
             "runtime/engine/RuntimeResources",
             "runtime/engine/Bootstrap",
+            "runtime/engine/WeightResidency",
+            "runtime/engine/ReclaimClass",
+            "runtime/engine/ReleasableMemory",
+        ),
+        exact=(
+            "runtime/model/Runtime.cpp",
+            "runtime/model/Runtime.hpp",
         ),
     ),
-    (
-        "Metal kernels / ops",
-        (
+    PathRule(
+        label="Metal kernels / ops",
+        prefixes=(
             "runtime/metal/",
             "runtime/ops/",
         ),
     ),
-]
+)
 
-MEDIUM_IMPACT_RULES: list[tuple[str, tuple[str, ...]]] = [
-    ("Server / API", ("server/",)),
-    ("Desktop app", ("app/",)),
-    ("Installer / CLI", ("install/", "splash")),
-    ("Engine runtime", ("runtime/engine/",)),
-]
+MEDIUM_IMPACT_RULES: tuple[PathRule, ...] = (
+    PathRule(label="Server / API", prefixes=("server/",)),
+    PathRule(label="Desktop app", prefixes=("app/",)),
+    PathRule(label="Installer / CLI", prefixes=("install/",), exact=("splash",)),
+    PathRule(label="Engine runtime", prefixes=("runtime/engine/",)),
+)
 
 
 @dataclass(frozen=True)
@@ -106,15 +138,18 @@ def parse_semver(tag: str) -> tuple[int, int, int] | None:
 
 
 def classify_paths(paths: list[str] | tuple[str, ...]) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    high: list[str] = []
-    medium: list[str] = []
-    for label, prefixes in HIGH_IMPACT_RULES:
-        if any(any(p.startswith(prefix) for prefix in prefixes) for p in paths):
-            high.append(label)
-    for label, prefixes in MEDIUM_IMPACT_RULES:
-        if any(any(p.startswith(prefix) for prefix in prefixes) for p in paths):
-            medium.append(label)
-    return tuple(high), tuple(medium)
+    high = tuple(rule.label for rule in HIGH_IMPACT_RULES if any(rule.matches(p) for p in paths))
+    medium = tuple(rule.label for rule in MEDIUM_IMPACT_RULES if any(rule.matches(p) for p in paths))
+    return high, medium
+
+
+def unique_categories(commits: list[CommitInfo]) -> list[str]:
+    cats: list[str] = []
+    for commit in commits:
+        for cat in commit.high_categories:
+            if cat not in cats:
+                cats.append(cat)
+    return cats
 
 
 def decide_verdict(
@@ -126,49 +161,50 @@ def decide_verdict(
     if not commits:
         return "UP TO DATE", ["No unmerged commits on upstream/main."]
 
-    high_categories: list[str] = []
-    for commit in commits:
-        for cat in commit.high_categories:
-            if cat not in high_categories:
-                high_categories.append(cat)
-
     high_commits = [c for c in commits if c.high_categories]
     high_fixes = [c for c in commits if c.high_categories and c.is_fix]
     medium_fixes = [c for c in commits if c.medium_categories and c.is_fix]
+    unique_fix_shas = {c.sha for c in high_fixes} | {c.sha for c in medium_fixes}
 
     release_bodies = "\n".join(r.get("body") or "" for r in new_releases)
     release_hits_hot = bool(RELEASE_HOT_RE.search(release_bodies))
-    release_has_fix = bool(FIX_KEYWORD_RE.search(release_bodies))
 
     reasons: list[str] = []
     if new_tags:
         tag_list = ", ".join(new_tags)
-        if high_commits or high_fixes or medium_fixes or release_hits_hot or release_has_fix:
+        if high_commits or unique_fix_shas or release_hits_hot:
             reasons.append(f"New upstream release ({tag_list}).")
-            if high_categories:
-                reasons.append(f"Touches WorkMac hot paths: {', '.join(high_categories)}.")
+            high_cats = unique_categories(high_commits)
+            if high_cats:
+                reasons.append(f"Touches WorkMac hot paths: {', '.join(high_cats)}.")
             elif release_hits_hot:
-                reasons.append("Release notes mention Qwen4, looping, memory, vision, or Metal.")
-            if high_fixes or medium_fixes:
-                reasons.append(f"Includes {len(high_fixes) + len(medium_fixes)} fix/stability commit(s).")
+                reasons.append("Release notes mention Qwen4, looping, DFlash2, streamed experts, memory, vision, or Metal.")
+            if unique_fix_shas:
+                reasons.append(f"Includes {len(unique_fix_shas)} fix/stability commit(s).")
             return "UPDATE RECOMMENDED", reasons
-        reasons.append(f"New upstream release ({tag_list}), but changes are outside Qwen4/streamed-expert/Metal hot paths.")
+        reasons.append(
+            f"New upstream release ({tag_list}), but changes are outside Qwen4/streamed-expert/Metal hot paths."
+        )
         return "OPTIONAL UPDATE", reasons
 
     if high_fixes:
+        fix_cats = unique_categories(high_fixes)
         reasons.append(
-            f"{len(high_fixes)} untagged fix/stability commit(s) touch {', '.join(high_categories)}."
+            f"{len(high_fixes)} untagged fix/stability commit(s) touch {', '.join(fix_cats)}."
         )
         return "UPDATE RECOMMENDED", reasons
 
     if high_commits:
+        high_cats = unique_categories(high_commits)
         reasons.append(
-            f"{len(high_commits)} untagged commit(s) touch {', '.join(high_categories)}; usually fine to wait for the next release tag unless you want a specific change now."
+            f"{len(high_commits)} untagged commit(s) touch {', '.join(high_cats)}; "
+            "usually fine to wait for the next release tag unless you want a specific change now."
         )
         return "OPTIONAL UPDATE", reasons
 
     reasons.append(
-        f"{len(commits)} untagged commit(s) outside Qwen4/streamed-expert/Metal hot paths; wait for the next Splash release."
+        f"{len(commits)} untagged commit(s) outside Qwen4/streamed-expert/Metal hot paths; "
+        "wait for the next Splash release."
     )
     return "WAIT", reasons
 
@@ -186,19 +222,24 @@ def git_commits(repo: Path, merge_base: str, upstream_ref: str) -> list[CommitIn
     proc = run_git(
         repo,
         "log",
+        "--first-parent",
         "--reverse",
-        "--format=%H%x1f%h%x1f%s",
+        "--format=%H%x1f%h%x1f%s%x1f%b%x1e",
         f"{merge_base}..{upstream_ref}",
     )
     commits: list[CommitInfo] = []
-    for line in proc.stdout.splitlines():
-        if not line.strip():
+    for record in proc.stdout.split("\x1e"):
+        record = record.strip("\r\n")
+        if not record:
             continue
-        sha, short_sha, subject = line.split("\x1f", 2)
-        files_proc = run_git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", sha)
-        files = tuple(f for f in files_proc.stdout.splitlines() if f.strip())
+        sha, short_sha, subject, body = record.split("\x1f", 3)
+        # `-m --first-parent` reports files against parent 1 for both normal and merge commits.
+        files_proc = run_git(repo, "show", "-m", "--first-parent", "--format=", "--name-only", sha)
+        files = tuple(sorted({f.strip() for f in files_proc.stdout.splitlines() if f.strip()}))
         high, medium = classify_paths(files)
-        is_fix = bool(FIX_KEYWORD_RE.search(subject))
+        first_body_line = next((ln.strip() for ln in body.splitlines() if ln.strip()), "")
+        search_text = f"{subject}\n{first_body_line}" if subject.startswith("Merge pull request") else subject
+        is_fix = bool(FIX_KEYWORD_RE.search(search_text))
         commits.append(
             CommitInfo(
                 sha=sha,
@@ -235,7 +276,7 @@ def check_merge_conflicts(repo: Path, custom_ref: str, upstream_ref: str) -> tup
 
 
 def fetch_upstream_releases(upstream_repo: str, token: str | None) -> list[dict[str, Any]]:
-    url = f"https://api.github.com/repos/{upstream_repo}/releases?per_page=10"
+    url = f"https://api.github.com/repos/{upstream_repo}/releases?per_page=30"
     headers = {
         "Accept": "application/vnd.github+json",
         "User-Agent": "splash-fork-upstream-sync",
@@ -248,18 +289,28 @@ def fetch_upstream_releases(upstream_repo: str, token: str | None) -> list[dict[
             data = json.loads(resp.read().decode("utf-8"))
             if isinstance(data, list):
                 return data
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
+    except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
+        print(f"Warning: failed to fetch upstream releases from {upstream_repo}: {exc}", file=sys.stderr)
         return []
     return []
 
 
+def escape_issue_refs(text: str) -> str:
+    """Wrap bare #123 references in backticks so GitHub does not link them to fork issues."""
+    return ISSUE_REF_RE.sub(r"`#\1`", text)
+
+
 def trim_release_body(body: str, max_lines: int = 18) -> str:
     lines = [line.rstrip() for line in body.strip().splitlines()]
-    # Stop before the generic Upgrade/Thanks footer to keep PRs readable.
     trimmed: list[str] = []
     for line in lines:
         if line.strip().lower().startswith("## upgrade"):
             break
+        # Demote H2/H3 release headings so they nest cleanly under ### Release Name.
+        if line.startswith("## "):
+            line = "#### " + line[3:]
+        elif line.startswith("### "):
+            line = "##### " + line[4:]
         trimmed.append(line)
         if len(trimmed) >= max_lines:
             trimmed.append("…")
@@ -343,14 +394,14 @@ def render_pr(report: dict[str, Any]) -> tuple[str, str, list[str]]:
         lines.extend(["", "## High-Impact Commits (Qwen4 / Streamed Experts / Vision / Metal)"])
         for c in high_commits[:25]:
             cats = ", ".join(c["high_categories"])
-            lines.append(f"- `{c['short_sha']}` {c['subject']} *({cats})*")
+            lines.append(f"- `{c['short_sha']}` {escape_issue_refs(c['subject'])} *({cats})*")
         if len(high_commits) > 25:
             lines.append(f"- … and {len(high_commits) - 25} more high-impact commits")
 
     if other_commits:
         lines.extend(["", "## Other Upstream Commits"])
         for c in other_commits[:25]:
-            lines.append(f"- `{c['short_sha']}` {c['subject']}")
+            lines.append(f"- `{c['short_sha']}` {escape_issue_refs(c['subject'])}")
         if len(other_commits) > 25:
             lines.append(f"- … and {len(other_commits) - 25} more commits")
 
@@ -363,9 +414,11 @@ def render_pr(report: dict[str, Any]) -> tuple[str, str, list[str]]:
             "cd /Users/julian/projects/splash",
             ".github/scripts/fork-sync.sh build",
             "```",
-            "After tests pass and `dist/Splash-*.dmg` builds, push `custom` to `origin` (this automatically closes this PR as merged) and copy the new `.dmg` to WorkMac.",
+            "After tests pass and `dist/Splash-*.dmg` builds, push `custom` to `origin` "
+            "(this automatically closes this PR as merged) and copy the new `.dmg` to WorkMac.",
             "",
-            "> **Reminder:** Do not use Splash's built-in **Check for Updates…** on WorkMac — it installs upstream `incoai/splash` and overwrites this fork's optimizations.",
+            "> **Reminder:** Do not use Splash's built-in **Check for Updates…** on WorkMac — "
+            "it installs upstream `incoai/splash` and overwrites this fork's optimizations.",
         ]
     )
 
@@ -477,6 +530,27 @@ def analyze(
     return report
 
 
+def format_summary_markdown(report: dict[str, Any]) -> str:
+    base_label = report["base_tag"] or report["merge_base"][:8]
+    lines = [
+        f"### WorkMac Update Verdict: `{report['verdict']}`",
+        "",
+        f"- **Base:** `{base_label}` (`{report['merge_base'][:8]}`)",
+        f"- **Upstream:** `{report['upstream_sha'][:8]}` ({report['commit_count']} new commit(s))",
+    ]
+    if report["new_tags"]:
+        lines.append(f"- **New releases:** {', '.join(f'`{t}`' for t in report['new_tags'])}")
+    if report["commit_count"]:
+        merge_msg = "clean" if report["clean_merge"] else "CONFLICTS: " + ", ".join(f"`{f}`" for f in report["conflict_files"])
+        lines.append(f"- **Merge preview:** {merge_msg}")
+        if report["overlap_files"]:
+            overlap = ", ".join(f"`{f}`" for f in report["overlap_files"][:8])
+            lines.append(f"- **Overlap ({len(report['overlap_files'])}):** {overlap}")
+    for reason in report["reasons"]:
+        lines.append(f"- {reason}")
+    return "\n".join(lines) + "\n"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=Path.cwd())
@@ -485,6 +559,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--upstream-repo", default="incoai/splash")
     parser.add_argument("--no-fetch-releases", action="store_true")
     parser.add_argument("--format", choices=("text", "json", "markdown"), default="text")
+    parser.add_argument("--summary-file", type=Path, default=None, help="Append Markdown summary to this file")
     args = parser.parse_args(argv)
 
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
@@ -497,10 +572,14 @@ def main(argv: list[str] | None = None) -> int:
         token=token,
     )
 
+    if args.summary_file is not None:
+        with args.summary_file.open("a", encoding="utf-8") as fh:
+            fh.write(format_summary_markdown(report))
+
     if args.format == "json":
         print(json.dumps(report, indent=2))
     elif args.format == "markdown":
-        print(report["pr_body"] if report["commit_count"] else "Up to date with upstream/main.")
+        print(report["pr_body"] if report["commit_count"] else format_summary_markdown(report))
     else:
         base_label = report["base_tag"] or report["merge_base"][:8]
         print(f"Verdict:  {report['verdict']}")
