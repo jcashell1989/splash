@@ -596,6 +596,25 @@ public:
     if (chunks_ > 1) groupCell_ = groupCellBuffers(backend, get(PrefillTensor::GroupCell), geometry.target.stateLayout);
     if (cursor != bytes_)
       throw std::logic_error("prefill arena mismatch");
+    initialize(geometry);
+  }
+
+  // Both inverse frequency tables and the reply capture space belong
+  // to this allocation. Decode still uses them until the last lane ends.
+  void defer(metal::MetalBackend &backend) {
+    if (base_.allocatedBytes()) backend.releaseMemory(base_);
+  }
+
+  [[nodiscard]] uint64_t deferredBytes() const noexcept { return base_.allocatedBytes() ? 0 : bytes_; }
+
+  void restore(metal::MetalBackend &backend, const RuntimeGeometry &geometry) {
+    if (!deferredBytes()) return;
+    backend.restoreMemory(base_);
+    initialize(geometry);
+  }
+
+private:
+  void initialize(const RuntimeGeometry &geometry) {
     // A target without RoPE has no table of its pairs; its draft's rotates.
     auto *target = static_cast<float *>(
         get(PrefillTensor::TargetInverseFrequencies).contents());
@@ -615,6 +634,7 @@ public:
       std::memset(counters.contents(), 0, counters.sizeBytes());
   }
 
+public:
   // Chunk `chunk`'s view of a group's tensor (prefillGroupTensor), or the
   // tensor of an arena of one chunk.
   [[nodiscard]] metal::MetalBuffer get(PrefillTensor tensor, uint32_t chunk) const {
@@ -647,7 +667,7 @@ public:
     return groupCell_ ? &*groupCell_ : nullptr;
   }
   [[nodiscard]] const TargetArena &target() const noexcept { return target_; }
-  [[nodiscard]] uint64_t bytes() const noexcept { return bytes_; }
+  [[nodiscard]] uint64_t bytes() const noexcept { return base_.allocatedBytes(); }
 
 private:
   uint64_t bytes_ = 0;

@@ -2689,8 +2689,8 @@ void testSpilledRuntimeBoundary(const char *metallibPath) {
   runtime->releaseIdleMemory(0);
   runtime->releaseIdleMemory(1);
   const uint64_t released = allocated - resources->backend().refreshMemoryStats().allocatedBytes;
-  require(ready > prefill() && released == ready - prefill(),
-          "an idle streamed model did not return its private prefill memory");
+  require(ready && !prefill() && released == ready,
+          "an idle streamed model did not return both prefill allocations");
   runtime->beginColdRequest(request, 0);
   runtime->releaseIdleMemory(2);
   require(prefill() == ready, "a lane started or waited for prefill without the target scratch");
@@ -2729,7 +2729,7 @@ void testSpilledRuntimeBoundary(const char *metallibPath) {
   runtime->end(request.id);
   require(!staging.state().currentBytes, "the staging stayed once every request it was reserved for left");
   runtime->releaseIdleMemory(3);
-  require(prefill() == ready - released, "a suspended request pinned the private prefill memory");
+  require(prefill() == ready - released, "a suspended request pinned prefill memory");
   request.id = 912;
   require(runtime->resume(request).granted() && prefill() == ready,
           "a suspended prompt resumed without restoring the target scratch");

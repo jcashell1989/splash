@@ -1225,11 +1225,14 @@ struct Runtime::Impl {
   // counts the rows it shares as reuses, each once.
   StateAdmission activate(const ModelRequest &request, uint32_t stateLane,
                           std::vector<ImageState> &images) {
-    const uint64_t prefillBytes = targetModel->deferredPrefillBytes();
+    const uint64_t prefillBytes = targetModel->deferredPrefillBytes() + prefillArena->deferredBytes();
+    const auto restorePrefill = [&] {
+      if (!prefillBytes) return;
+      targetModel->restorePrefill();
+      prefillArena->restore(backend, geometry);
+    };
     if (request.images.empty())
-      return laneAdmission(stateLane, states.tryActivateLane(stateLane, request.id, prefillBytes, [&] {
-        if (prefillBytes) targetModel->restorePrefill();
-      }));
+      return laneAdmission(stateLane, states.tryActivateLane(stateLane, request.id, prefillBytes, restorePrefill));
     // The engine rejects image requests at submission when there is no vision.
     if (!model.descriptor.hasVision())
       throw std::logic_error("image request reached a model without vision");
@@ -1276,7 +1279,7 @@ struct Runtime::Impl {
     std::shared_ptr<ops::ImageEncoder> encoder;
     const uint8_t *pixels = request.imagePixels.data();
     const auto allocate = [&] {
-      if (prefillBytes) targetModel->restorePrefill();
+      restorePrefill();
       if (weightBytes) model.images->restoreDeferred();
       if (encoderBytes) {
         encoder = ops::ImageEncoder::make(backend, model.vision.tensors, encodePatches);
@@ -3953,8 +3956,11 @@ void Runtime::releaseIdleMemory(double nowMilliseconds) {
   // replays only after activate() has restored the prefill allocation.
   const auto prefilling = [](const auto &pair) { return pair.second.resident && !pair.second.promptComplete; };
   if ((s.geometry.streamedExperts || s.geometry.spilledKv) && !s.backend.commandInFlight() &&
-      std::ranges::none_of(s.requests, prefilling))
+      std::ranges::none_of(s.requests, prefilling)) {
     s.targetModel->deferPrefill();
+    if (std::ranges::none_of(s.requests, [](const auto &pair) { return pair.second.resident; }))
+      s.prefillArena->defer(s.backend);
+  }
   const auto &images = s.model.images;
   if (!images || !images->canDefer() || s.model.vision.files.empty()) return;
   // A pending start can pin the encoder across a resource retry. An
