@@ -1519,18 +1519,29 @@ void testPlanSetsTheStoresFloor() {
               spilling.expertFloorShare == 1.0,
           "a store that can spill does not reserve its entire floor");
   const uint64_t freeSpill = spilling.spill.floorBytes - spilling.spill.heldBytes();
-  require(freeSpill && spilling.expertBorrowBytes == std::min(freeSpill, inputs.experts.allBytes - spilling.expertBytes),
-          "an automatic store did not borrow just the on-demand part of the spill floor");
-  // Identify part of the fixed reservation as vision. The context and
-  // both stores' reservations are unchanged, only the loan can increase.
-  StreamedMemoryInputs vision = inputs;
-  vision.visionBytes = kGiB;
+  const uint64_t limitBytes = inputs.hardBudgetBytes / 32;
+  require(freeSpill > limitBytes && spilling.expertBorrowBytes == limitBytes,
+          "a large spill floor did not bound the automatic store's loan");
+  // With a shorter window on a larger Mac, the free spill memory
+  // binds first. Identify part of the fixed reservation as vision.
+  // Only the loan can increase, still subject to the same limit.
+  StreamedMemoryInputs vision = kFlashNext.inputs(kM5Pro);
+  vision.experts.allBytes = 80 * kGiB;
+  vision.requestedContextTokens = 98'304;
+  const StreamedMemoryPlan text = requirePlan(vision);
+  const uint64_t available = text.spill.floorBytes - text.spill.heldBytes();
+  require(available && text.expertBorrowBytes == available,
+          "the store borrowed the resident part of the spill floor");
+  vision.visionBytes = 256 * kMiB;
   const StreamedMemoryPlan deferred = requirePlan(vision);
-  require(deferred.expertBytes == spilling.expertBytes && deferred.tableBytes == spilling.tableBytes &&
-              deferred.spill.floorBytes == spilling.spill.floorBytes &&
-              deferred.expertBorrowBytes == std::min(freeSpill + kGiB, inputs.experts.allBytes - spilling.expertBytes),
+  require(deferred.expertBytes == text.expertBytes && deferred.tableBytes == text.tableBytes &&
+              deferred.spill.floorBytes == text.spill.floorBytes &&
+              deferred.expertBorrowBytes == available + vision.visionBytes,
           "a deferred vision image was charged twice or changed the reservation");
-  StreamedMemoryInputs unwritable = vision;
+  vision.visionBytes = kGiB;
+  require(requirePlan(vision).expertBorrowBytes == vision.hardBudgetBytes / 32,
+          "vision let the expert loan exceed its limit");
+  StreamedMemoryInputs unwritable = inputs;
   unwritable.tierWritable = false;
   const StreamedMemoryPlan limit = requirePlan(unwritable);
   require(!limit.expertBorrowBytes, "a store borrowed from a disabled spill tier");

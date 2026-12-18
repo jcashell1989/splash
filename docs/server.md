@@ -424,7 +424,8 @@ store starts at its floor. Before Ready and between commands the memory
 ledger lets it grow as the host allows ([streamed experts](#streamed-experts)).
 Reserved chunks missing at startup count in
 `memory_plan.budget.host_held_back_bytes`. Where KV can spill, the store can
-also borrow room for extra chunks from idle spill and vision memory.
+also borrow up to 1/32 of the memory limit from idle spill and vision
+memory (512 MiB at `--max-memory 16G`).
 This leaves the context, resident KV capacity and spill limits unchanged.
 The automatic SSD cache gives up its state staging where that alone
 would stream a part, unless the target's KV spills to it. A size of
@@ -701,10 +702,11 @@ SSD, and a store holds as many of them as fit (`ExpertStore`,
 bytes. The plan counts the store's reservation in
 `target_weights_bytes` and `host_held_back_bytes`. Under auto the store
 starts at its floor. When KV can spill to the SSD cache, the floor holds the
-whole reservation. Extra chunks can borrow the spill floor less its
-tables and Index runway, plus the vision tower's reservation. Otherwise
-the floor holds 85% of the reserved slots. The store returns chunks down to its floor
-as needed ([memory and context](#memory-and-context)). With `--expert-memory SIZE`
+whole reservation. Extra chunks can borrow from the spill floor less its
+tables and Index runway, and from the idle vision tower's reservation.
+The combined loan is at most 1/32 of the memory limit. Without spill the
+floor holds 85% of the reserved slots. The store returns chunks down to
+its floor as needed ([memory and context](#memory-and-context)). With `--expert-memory SIZE`
 the store is exactly SIZE bytes, its slots, staging and tables, rounded to
 whole slots and chunks, which startup says where they differ: its cap and
 its floor both, so it neither grows nor gives memory back, and the context

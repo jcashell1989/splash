@@ -2695,10 +2695,12 @@ store's floor covers its reservation where the run can spill, otherwise
 0.85 of the reserved slots. An explicit `--expert-memory` size sets both
 floor and cap. An automatic store can borrow the spill floor less the table
 and Index runway bytes (`KvSpillPlan::heldBytes`), plus the deferred vision
-image. These extra chunks grow only into free space after lane demand. Claims that can take rebuilt
-pools can reclaim them before forcing active KV to spill. If the SSD tier
-fails to open, the engine removes the loan and recomputes the floor before
-serving. No claim takes the store below its floor.
+image. The combined loan is capped at 1/32 of the hard budget (512 MiB
+at 16 GiB), leaving most of a long window's reserve unwired for shorter
+requests. These extra chunks grow only into free space after lane demand.
+Claims that can take rebuilt pools can reclaim them before forcing active KV
+to spill. If the SSD tier fails to open, the engine removes the loan and
+recomputes the floor before serving. No claim takes the store below its floor.
 After the host's pass a pool grows one unit, an elastic store chunk of about
 1 GiB, once 30 s have passed since its last try and since a request's claim went
 unmet or took a pool unit above a floor, the pass command, a release, a

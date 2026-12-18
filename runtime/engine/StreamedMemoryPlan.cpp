@@ -347,11 +347,13 @@ StreamedMemoryResult planParts(const StreamedMemoryInputs &in, const Part &exper
     }
   }
   // The spill tables and Index runway stay resident. The rest of
-  // the spill floor and the tower deferred after warmup can back
-  // reclaimable slots. Fixed and already loaded stores take no loan.
+  // the spill floor and the deferred tower can back reclaimable
+  // slots. Limit the loan to 1/32 of the budget (512 MiB at 16 GiB)
+  // so long windows do not wire their spill reserve for short prompts.
   if (spill.enabled && experts.automatic && plan.expertBytes) {
     const uint64_t idle = saturatingSubtract(spill.floorBytes, spill.heldBytes());
-    plan.expertBorrowBytes = std::min(experts.all - plan.expertBytes, saturatingAdd(idle, in.visionBytes));
+    plan.expertBorrowBytes = std::min({experts.all - plan.expertBytes, saturatingAdd(idle, in.visionBytes),
+                                       in.hardBudgetBytes / 32});
   }
   return {plan, {}};
 }

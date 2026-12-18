@@ -24,7 +24,7 @@ struct StreamedMemoryInputs final {
   // lanes' state and KV: the weights that load, the reserves, the state
   // staging and the Neural Engine split.
   uint64_t fixedBytes = 0;
-  // Included in fixedBytes and reclaimable after warmup until first use.
+  // Included in fixedBytes and reclaimable while vision is idle.
   uint64_t visionBytes = 0;
   // The arenas of the model's geometry (model::plannedRuntimeMemory), which
   // its files give before it loads (model::plannedTargetGeometry), by what
@@ -80,7 +80,7 @@ struct StreamedMemoryInputs final {
 struct StreamedMemoryPlan final {
   uint64_t expertBytes = 0;
   // Extra slots an automatic store can borrow while vision and spill
-  // buffers are idle. Only expertBytes is reserved.
+  // buffers are idle, up to 1/32 of the budget. Only expertBytes is reserved.
   uint64_t expertBorrowBytes = 0;
   uint64_t expertFloorBytes = 0;
   double expertFloorShare = model::kExpertFloorShare;
