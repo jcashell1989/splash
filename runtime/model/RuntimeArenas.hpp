@@ -436,8 +436,10 @@ struct TargetArenaLayout final {
 
 // The target step tensors of a command (TargetRows), views of an arena's
 // allocation from `offset` on: a prompt's (the prefill arena's) or a decode
-// step's (the decode arena's, which runs between a prompt's passes). Row
-// tensors hold their rows in order, a decode step's lanes' packed as its
+// step's (the decode arena's, which runs between a prompt's passes).
+// A prompt keeps its transient phases in a second allocation so it can
+// lend those bytes to reply capture after dropping the carried rows.
+// Tensors hold their rows in order, a decode step's lanes' packed as its
 // layout places them (DecodeArena::rows), and a group tensor chunk c's rows
 // from c times a chunk's bytes on.
 class TargetArena final {
@@ -447,15 +449,17 @@ public:
   }
 
   TargetArena(metal::MetalBackend &backend, const metal::MetalBuffer &base, uint64_t offset,
-              const QwenTargetGeometry &target, const TargetRows &shape)
+              const QwenTargetGeometry &target, const TargetRows &shape, const metal::MetalBuffer &workspace = {})
       : shape_(shape) {
     const TargetArenaLayout layout = targetArenaLayout(target, shape);
     for (uint32_t index = 0; index < layout.sizes.size(); ++index) {
       if (!layout.sizes[index]) continue;
-      const uint64_t at = checkedAdd(offset, layout.offsets[index], "target arena");
-      tensors_[index] = backend.view(base, at, layout.sizes[index]);
+      const bool separate = workspace && layout.offsets[index] >= layout.carriedBytes;
+      const uint64_t at = separate ? layout.offsets[index] - layout.carriedBytes
+                                   : checkedAdd(offset, layout.offsets[index], "target arena");
+      tensors_[index] = backend.view(separate ? workspace : base, at, layout.sizes[index]);
       if (shape.chunks > 1 && targetGroupTensor(static_cast<TargetTensor>(index)))
-        chunkViews_[index] = groupViews(backend, base, at, layout.sizes[index], shape.chunks);
+        chunkViews_[index] = groupViews(backend, separate ? workspace : base, at, layout.sizes[index], shape.chunks);
     }
   }
 
@@ -573,48 +577,40 @@ prefillTensorBytes(const RuntimeGeometry &geometry,
 // The target step tensors (target(), prefillTargetRows) and the prompt's
 // own. A group's tensors (prefillGroupTensor) hold chunk c's rows from c
 // times a chunk's (aligned) bytes on, which get(tensor, c) views.
+struct PrefillArenaLayout;
 class PrefillArena final {
 public:
   PrefillArena(metal::MetalBackend &backend, const RuntimeGeometry &geometry,
-                const ops::ExecutionPlans &operators)
-      : bytes_(prefillArenaBytes(geometry, operators)), chunks_(geometry.prefillChunks),
-        base_(backend.allocateBuffer(bytes_, metal::BufferStorage::Shared, "qwen-shared-prefill")),
-        target_(backend, base_, 0, geometry.target, prefillTargetRows(geometry, operators)) {
-    const auto sizes = prefillTensorBytes(geometry, operators);
-    const auto layout = targetArenaLayout(geometry.target, target_.shape());
-    transientBegin_ = layout.carriedBytes;
-    transientBytes_ = layout.bytes - layout.carriedBytes;
-    uint64_t cursor = layout.bytes;
-    for (uint32_t index = 0; index < sizes.size(); ++index) {
-      if (sizes[index]) {
-        tensors_[index] = backend.view(base_, cursor, sizes[index]);
-        if (chunks_ > 1 && prefillGroupTensor(static_cast<PrefillTensor>(index)))
-          chunkViews_[index] = TargetArena::groupViews(backend, base_, cursor, sizes[index], chunks_);
-      }
-      cursor += alignUp(sizes[index]);
-    }
-    if (chunks_ > 1) groupCell_ = groupCellBuffers(backend, get(PrefillTensor::GroupCell), geometry.target.stateLayout);
-    if (cursor != bytes_)
-      throw std::logic_error("prefill arena mismatch");
-    initialize(geometry);
-  }
+                const ops::ExecutionPlans &operators);
 
-  // Both inverse frequency tables and the reply capture space belong
-  // to this allocation. Decode still uses them until the last lane ends.
-  void defer(metal::MetalBackend &backend) {
+  // The carried rows, group cell and linear scratch end with the last
+  // prompt. The inverse frequencies and space for a borrowed reply end
+  // with the last lane. Neither allocation can go during a command.
+  void defer(metal::MetalBackend &backend, bool decoding) {
     if (base_.allocatedBytes()) backend.releaseMemory(base_);
+    if (!decoding && workspace_.allocatedBytes()) backend.releaseMemory(workspace_);
   }
 
-  [[nodiscard]] uint64_t deferredBytes() const noexcept { return base_.allocatedBytes() ? 0 : bytes_; }
+  [[nodiscard]] uint64_t deferredBytes() const noexcept {
+    return (base_.allocatedBytes() ? 0 : base_.sizeBytes()) +
+           (workspace_.allocatedBytes() ? 0 : workspace_.sizeBytes());
+  }
 
   void restore(metal::MetalBackend &backend, const RuntimeGeometry &geometry) {
-    if (!deferredBytes()) return;
-    backend.restoreMemory(base_);
-    initialize(geometry);
+    if (!workspace_.allocatedBytes()) {
+      backend.restoreMemory(workspace_);
+      initializeFrequencies(geometry);
+    }
+    if (!base_.allocatedBytes()) {
+      backend.restoreMemory(base_);
+      initializeCounters();
+    }
   }
 
 private:
-  void initialize(const RuntimeGeometry &geometry) {
+  PrefillArena(metal::MetalBackend &backend, const RuntimeGeometry &geometry, const PrefillArenaLayout &layout);
+
+  void initializeFrequencies(const RuntimeGeometry &geometry) {
     // A target without RoPE has no table of its pairs; its draft's rotates.
     auto *target = static_cast<float *>(
         get(PrefillTensor::TargetInverseFrequencies).contents());
@@ -629,6 +625,9 @@ private:
       draft[dim] = std::pow(geometry.draft.rotaryTheta,
                             -static_cast<float>(dim) / geometry.draftRotaryPairs());
     }
+  }
+
+  void initializeCounters() {
     // Split projections return their counters to zero; they start there.
     if (const metal::MetalBuffer counters = get(PrefillTensor::LinearCounters))
       std::memset(counters.contents(), 0, counters.sizeBytes());
@@ -648,13 +647,12 @@ public:
     if (!chunkViews_[index].empty()) throw std::logic_error("a prefill group's tensor is bound by its chunk");
     return tensors_[index];
   }
-  // Only the transient layer workspace can be loaned to decode. The
-  // carried tensors precede it and the persistent RoPE tables and linear
-  // counters follow it. Both slots must fit without changing the arena.
+  // The transient workspace precedes the inverse frequency tables. Both
+  // reply slots must fit in it without changing the arena.
   [[nodiscard]] metal::MetalBuffer borrowTarget(metal::MetalBackend &backend, uint64_t bytes, uint32_t slot) const {
     if (!bytes || bytes > transientBytes_ / 2 || slot > 1)
       return {};
-    return backend.view(base_, transientBegin_ + slot * bytes, bytes);
+    return backend.view(workspace_, slot * bytes, bytes);
   }
   [[nodiscard]] uint32_t chunks() const noexcept { return chunks_; }
   // A group's scratch cell (PrefillTensor::GroupCell), whose views are empty
@@ -667,13 +665,12 @@ public:
     return groupCell_ ? &*groupCell_ : nullptr;
   }
   [[nodiscard]] const TargetArena &target() const noexcept { return target_; }
-  [[nodiscard]] uint64_t bytes() const noexcept { return base_.allocatedBytes(); }
+  [[nodiscard]] uint64_t bytes() const noexcept { return base_.allocatedBytes() + workspace_.allocatedBytes(); }
 
 private:
-  uint64_t bytes_ = 0;
   uint32_t chunks_ = 1;
-  uint64_t transientBegin_ = 0, transientBytes_ = 0;
-  metal::MetalBuffer base_;
+  uint64_t transientBytes_ = 0;
+  metal::MetalBuffer base_, workspace_;
   TargetArena target_;
   std::array<metal::MetalBuffer, prefillTensorCount> tensors_{};
   std::array<std::vector<metal::MetalBuffer>, prefillTensorCount> chunkViews_{};

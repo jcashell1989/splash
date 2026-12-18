@@ -1126,10 +1126,33 @@ void testYarnRuntime(const char *metallibPath) {
   const EngineMemoryBreakdown &budget = resources->memoryPlan().breakdown();
   std::unique_ptr<model::RuntimeModel> runtime;
   require(static_cast<bool>(admit(budget.sharedPrefillBytes + budget.sharedDecodeBytes, [&] {
-            const model::PrefillArena arena(context.backend, geometry, context.operators);
-            require(std::memcmp(arena.get(model::PrefillTensor::TargetInverseFrequencies).contents(),
-                                expected.data(), sizeof(expected)) == 0,
-                    "the prefill arena does not hold YaRN's frequencies");
+            model::PrefillArena arena(context.backend, geometry, context.operators);
+            const auto frequencies = arena.get(model::PrefillTensor::TargetInverseFrequencies);
+            const auto carried = arena.get(model::PrefillTensor::Captured, 0);
+            const auto reply = arena.borrowTarget(context.backend, 16384, 1);
+            const uint64_t ready = arena.bytes();
+            require(reply && carried && ready == model::prefillArenaBytes(geometry, context.operators) &&
+                        std::memcmp(frequencies.contents(), expected.data(), sizeof(expected)) == 0,
+                    "the prefill arena does not hold YaRN's frequencies and a reply");
+            auto *marker = static_cast<uint32_t *>(reply.contents());
+            *marker = 1234;
+            arena.defer(context.backend, true);
+            const uint64_t decoding = arena.bytes();
+            require(decoding && decoding < ready && arena.deferredBytes() == ready - decoding &&
+                        !carried.allocatedBytes() && reply.allocatedBytes() && *marker == 1234 &&
+                        std::memcmp(frequencies.contents(), expected.data(), sizeof(expected)) == 0,
+                    "decode lost its reply or frequencies, or pinned the prompt rows");
+            arena.restore(context.backend, geometry);
+            require(!arena.deferredBytes() && arena.bytes() == ready && carried.allocatedBytes() && *marker == 1234,
+                    "a new prompt did not restore the rows or changed a staged reply");
+            arena.defer(context.backend, true);
+            arena.defer(context.backend, false);
+            require(!arena.bytes() && arena.deferredBytes() == ready && !reply.allocatedBytes(),
+                    "a reply pinned the arena with no active lane");
+            arena.restore(context.backend, geometry);
+            require(!arena.deferredBytes() && arena.bytes() == ready &&
+                        std::memcmp(frequencies.contents(), expected.data(), sizeof(expected)) == 0,
+                    "the restored workspace lost YaRN's frequencies");
           })),
           "the YaRN prefill arena was refused");
   require(static_cast<bool>(admit(budget.sharedPrefillBytes + budget.sharedDecodeBytes,

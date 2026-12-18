@@ -427,6 +427,17 @@ passed without an encode, the control pass between commands gives the
 tower and encoder scratch back. Pending encodes keep them pinned. The
 embedding cache remains available for repeated images.
 
+On a target with streamed experts or spilled KV, the control pass also
+checks which prompt buffers are still in use (`Runtime::releaseIdleMemory`).
+An unfinished resident prompt holds its rows across commands. Once the
+last such prompt finishes, Qwen4 can return its private prefill scratch,
+and the shared arena can return the carried rows and linear counters.
+The transient workspace and rotary frequency tables stay allocated
+through decode because the lane can borrow space to capture its reply.
+With no resident lane, that workspace goes back too. Lane admission
+accounts for the missing allocations and restores the tables and zeroed
+counters before the next use, including a suspended request's replay.
+
 When the idle release passes without a request, the memory control between
 commands has the engine release the images' memory (`Engine::releaseIdleWeights`,
 `WeightResidency`, `WeightImages::release`): their buffers are freed, the

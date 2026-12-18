@@ -188,13 +188,59 @@ std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometr
   return result;
 }
 
-uint64_t prefillArenaBytes(const RuntimeGeometry &geometry,
-                          const ops::ExecutionPlans &operators) {
-  uint64_t bytes = TargetArena::bytes(geometry.target, prefillTargetRows(geometry, operators));
-  for (uint64_t value : prefillTensorBytes(geometry, operators)) {
-    bytes = checkedAdd(bytes, alignUp(value), "prefill arena");
+// A prompt's carried target rows and its own tensors are in one
+// allocation, except the two frequency tables that decode also reads.
+// Those follow the transient target phases in a second allocation, so
+// decode can still borrow that space to capture a reply under pressure.
+struct PrefillArenaLayout final {
+  TargetRows rows;
+  std::array<uint64_t, prefillTensorCount> sizes, offsets{};
+  uint64_t transient, baseBytes, workspaceBytes;
+
+  static bool inWorkspace(uint32_t index) {
+    const auto tensor = static_cast<PrefillTensor>(index);
+    return tensor == PrefillTensor::TargetInverseFrequencies || tensor == PrefillTensor::DraftInverseFrequencies;
   }
-  return bytes;
+
+  PrefillArenaLayout(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators)
+      : rows(prefillTargetRows(geometry, operators)), sizes(prefillTensorBytes(geometry, operators)) {
+    const auto target = targetArenaLayout(geometry.target, rows);
+    baseBytes = target.carriedBytes;
+    workspaceBytes = transient = target.bytes - target.carriedBytes;
+    for (uint32_t i = 0; i < sizes.size(); ++i) {
+      uint64_t &cursor = inWorkspace(i) ? workspaceBytes : baseBytes;
+      offsets[i] = cursor;
+      cursor = checkedAdd(cursor, alignUp(sizes[i]), "prefill arena");
+    }
+  }
+};
+
+uint64_t prefillArenaBytes(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators) {
+  const PrefillArenaLayout layout(geometry, operators);
+  return checkedAdd(layout.baseBytes, layout.workspaceBytes, "prefill arena");
+}
+
+PrefillArena::PrefillArena(metal::MetalBackend &backend, const RuntimeGeometry &geometry,
+                           const ops::ExecutionPlans &operators)
+    : PrefillArena(backend, geometry, PrefillArenaLayout(geometry, operators)) {}
+
+PrefillArena::PrefillArena(metal::MetalBackend &backend, const RuntimeGeometry &geometry,
+                           const PrefillArenaLayout &layout)
+    : chunks_(geometry.prefillChunks), transientBytes_(layout.transient),
+      base_(backend.allocateBuffer(layout.baseBytes, metal::BufferStorage::Shared, "qwen-shared-prefill")),
+      workspace_(backend.allocateBuffer(layout.workspaceBytes, metal::BufferStorage::Shared,
+                                        "qwen-shared-prefill-workspace")),
+      target_(backend, base_, 0, geometry.target, layout.rows, workspace_) {
+  for (uint32_t i = 0; i < layout.sizes.size(); ++i) {
+    if (!layout.sizes[i]) continue;
+    const auto &base = layout.inWorkspace(i) ? workspace_ : base_;
+    tensors_[i] = backend.view(base, layout.offsets[i], layout.sizes[i]);
+    if (chunks_ > 1 && prefillGroupTensor(static_cast<PrefillTensor>(i)))
+      chunkViews_[i] = TargetArena::groupViews(backend, base, layout.offsets[i], layout.sizes[i], chunks_);
+  }
+  if (chunks_ > 1) groupCell_ = groupCellBuffers(backend, get(PrefillTensor::GroupCell), geometry.target.stateLayout);
+  initializeFrequencies(geometry);
+  initializeCounters();
 }
 
 uint64_t plannedPrefillBytes(const RuntimeGeometry &geometry,

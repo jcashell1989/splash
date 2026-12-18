@@ -3958,8 +3958,8 @@ void Runtime::releaseIdleMemory(double nowMilliseconds) {
   if ((s.geometry.streamedExperts || s.geometry.spilledKv) && !s.backend.commandInFlight() &&
       std::ranges::none_of(s.requests, prefilling)) {
     s.targetModel->deferPrefill();
-    if (std::ranges::none_of(s.requests, [](const auto &pair) { return pair.second.resident; }))
-      s.prefillArena->defer(s.backend);
+    const bool decoding = std::ranges::any_of(s.requests, [](const auto &pair) { return pair.second.resident; });
+    s.prefillArena->defer(s.backend, decoding);
   }
   const auto &images = s.model.images;
   if (!images || !images->canDefer() || s.model.vision.files.empty()) return;
