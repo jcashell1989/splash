@@ -30,12 +30,9 @@ template <class ReleaseOne> uint64_t releaseUnits(uint64_t bytes, ReleaseOne rel
   return released;
 }
 
-// The store of streamed experts. Its floor chunks, staging and tables are
-// its floor; a unit is an elastic chunk, the last live one of the size with
-// the most above its floor going first (ExpertStore::releaseAboveFloor), all
-// of them in one compaction per size when the bytes asked reach them
-// (releaseToFloor), and the next one of the size with the least above its
-// floor coming back (growTowardCap). Released while idle, it holds nothing.
+// Reclaim staging used for slots first. Then shrink the format with
+// the largest share above its floor, or all formats for a full reclaim.
+// Growth restores one dedicated chunk in the format closest to its floor.
 class ExpertStorePool final : public ElasticPool {
 public:
   explicit ExpertStorePool(ExpertStore &store, bool borrowed = false) noexcept
@@ -44,7 +41,7 @@ public:
   [[nodiscard]] PoolState state() const override {
     const ExpertStoreStats stats = store_.stats();
     return {.name = "experts",
-            .floorBytes = stats.liveBytes ? stats.floorBytes - stats.deferredStagingBytes : 0,
+            .floorBytes = stats.liveFloor(),
             .currentBytes = stats.liveBytes,
             .capBytes = stats.capBytes - stats.deferredStagingBytes,
             .releaseUnitBytes = stats.releaseUnitBytes,
@@ -54,7 +51,7 @@ public:
   }
   uint64_t release(uint64_t bytes) override {
     const ExpertStoreStats stats = store_.stats();
-    if (stats.liveBytes && bytes >= stats.liveBytes - (stats.floorBytes - stats.deferredStagingBytes))
+    if (stats.liveBytes && bytes >= stats.liveBytes - stats.liveFloor())
       return store_.releaseToFloor();
     return releaseUnits(bytes, [this] { return store_.releaseAboveFloor(); });
   }

@@ -609,6 +609,77 @@ void streamedPredictions(MetalBackend &backend, const MoeShape &shape, const std
   printf("  skipped repeated incorrect predictions and loaded on demand with borrowed staging ok\n");
 }
 
+// The small decode buffer frees staging to hold another chunk. Exercise
+// its slots, then take them away for pressure, a prompt, and idle release.
+void streamedStagingLoan(MetalBackend &backend, const MoeShape &shape, const std::filesystem::path &directory) {
+  const Model m = makeModel(backend, shape, Q4K, true);
+  ExpertFile file(m, directory / "experts.bin");
+  const uint32_t extra = shape.experts / 4;
+  ExpertStoreOptions options = storeOptions(arenaBytes(m, shape.experts + extra) + kSpareBytes, file.blocks, shape);
+  options.floorBytes = ExpertStore::fixedBytes(file.blocks, shape) + arenaBytes(m, shape.experts);
+  ExpertStore store(backend, file.blocks, shape, options);
+  splash::model::ExpertStorePool pool(store, true);
+  std::array<BlockMoeWeights, 2> streamed{m.weights, m.weights};
+  for (uint32_t i = 0; i < 2; ++i) store.bind(i, streamed[i]);
+  const auto workspace = zeros(backend, store.decodeStagingBytes(), "expert-decode-workspace");
+  const uint64_t staging = store.stats().stagingBytes;
+  store.deferStaging(workspace);
+  require(store.deferredStagingBytes() == staging, "a store below its cap held staging for slots");
+  store.restoreStaging();
+  growToCap(store);
+  const auto full = store.stats();
+  const auto lend = [&] {
+    store.deferStaging(workspace);
+    store.deferStaging(workspace);
+    const auto active = store.stats();
+    const auto state = pool.state();
+    require(active.slots == full.slots + extra && active.chunks == full.chunks + 1 &&
+                active.liveBytes == full.liveBytes && active.arenaBytes == full.arenaBytes &&
+                active.lentStagingBytes == staging && !store.deferredStagingBytes(),
+            "staging slots changed the allocation or were counted twice");
+    require(state.floorBytes + staging == full.floorBytes && state.releaseUnitBytes == staging &&
+                state.releaseUnits.size() == 2 && state.releaseUnits.back() == full.releaseUnitBytes &&
+                !state.growUnitBytes, "the staging loan is not the first reclaimable unit");
+  };
+  Buffers b;
+  const auto check = [&](const StepPlan &step) {
+    freshRows(backend, b, shape);
+    const auto want = runWeights(backend, m.weights, b, step);
+    for (const auto &block : streamed)
+      require(runWeights(backend, block, b, step) == want && slotsHoldTheirExperts(m, block, b, step.plan),
+              "staging exchange changed a routed expert or the result");
+  };
+  const auto prompt = prefillStep(shape, kMaximumRows);
+  const auto decode = decodeStep(shape, 4, 8);
+  check(prompt);
+  lend();
+  check(decode);
+  require(store.stats().resident > full.slots, "decode did not use the extra slots");
+  require(pool.release(1) == staging && store.deferredStagingBytes() == staging &&
+              store.stats().slots == full.slots && pool.state().currentBytes + staging == full.liveBytes,
+          "pressure reclaimed the wrong memory");
+  check(decode);
+  store.restoreStaging();
+  check(prompt);
+  lend();
+  check(decode);
+  store.restoreStaging();
+  require(store.stats().slots == full.slots && !store.deferredStagingBytes(), "a prompt did not recover staging");
+  check(prompt);
+  lend();
+  check(decode);
+  store.deferStaging();
+  require(store.deferredStagingBytes() == staging && store.stats().slots == full.slots,
+          "idle release kept the staging loan");
+  store.restoreStaging();
+  lend();
+  require(store.releaseToFloor() == staging + full.liveBytes - full.floorBytes &&
+              pool.state().currentBytes == pool.state().floorBytes, "staging loan remained above the floor");
+  store.restoreStaging();
+  check(prompt);
+  printf("  returned decode slots under pressure, on prompt admission and at idle ok\n");
+}
+
 // A long prefill chunk's loads are recycled before the experts a decode step
 // routed: three blocks share the slots of one block and the decode step's
 // experts and three slots, and after a decode step of the last block two
@@ -2220,6 +2291,7 @@ int main(int argc, const char *argv[]) {
       const splash::test::TemporaryDirectory directory("expert-store");
       int failures = 0;
       streamedPredictions(backend, kShapes[1], directory.path());
+      streamedStagingLoan(backend, kShapes[1], directory.path());
       for (const MoeShape &shape : kShapes) {
         printf("%u experts, top %u, hidden %u, %u wide:\n", shape.experts, shape.expertsPerToken, shape.hiddenSize,
                shape.expertIntermediateSize);

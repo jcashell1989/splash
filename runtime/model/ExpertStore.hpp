@@ -69,8 +69,8 @@
 // finishes any missing or failed reads of the experts it routes. A failed
 // read of an expert it does not route does not fail the load.
 //
-// Between requests the engine can return the staging alone and retain
-// every live slot. Trellis sources keep scales and signs in that space,
+// At idle, compact any staging slots into the dedicated chunks and
+// release staging. Trellis sources keep scales and signs in that space,
 // so only a full release can return theirs. On a full idle release
 // (model::WeightMemory) every slot is free. A restore takes
 // the floor chunks and the staging back in one part, as memory the next
@@ -93,8 +93,8 @@
 // restoreStaging(), readFirstBlockAhead(), releaseAboveFloor(), releaseToFloor() and
 // growTowardCap() on the engine thread while no command
 // is in flight (model::WeightMemory), so never beside a load, under the
-// store's mutex, which orders them against a read-ahead's start; a
-// read-ahead writes the staging alone, so chunk resizes let it run on.
+// store's mutex. A resize of dedicated chunks can overlap a read-ahead.
+// A change to staging waits for its readers to stop.
 // released() and deferredStagingBytes() run on the engine thread and
 // stats() on any. None of those three queries waits for a
 // load: a status query never waits behind a command's reads.
@@ -204,11 +204,11 @@ public:
   // reads are what it moved between its submission and its completion.
   // Any thread; never waits for a load.
   [[nodiscard]] uint64_t readBytes() const;
-  // Return SSD staging without evicting a slot. One lane decoding
-  // alone can borrow decodeStagingBytes() of prefill memory instead.
-  // Keep that view allocated until restoreStaging, a defer without
-  // a view, or a full release. The next lane restores full staging
-  // under admission before using the prefill arena.
+  // One lane can use decodeStagingBytes() of the prefill workspace
+  // for reads. Keep the view alive until restoreStaging, a defer
+  // without a view, or a full release. At the cap the store can use
+  // full staging for extra slots, otherwise it releases the buffer.
+  // A new prompt restores full staging before using the shared arena.
   [[nodiscard]] uint64_t decodeStagingBytes() const noexcept;
   void deferStaging(const metal::MetalBuffer &borrow = {});
   [[nodiscard]] uint64_t deferredStagingBytes() const noexcept;
@@ -220,23 +220,13 @@ public:
   [[nodiscard]] bool released() const noexcept override;
   void release() override;
   [[nodiscard]] bool restore(const metal::AllocationAdmission &admit) override;
-  // While memory is short: gives back the last live elastic chunk of the
-  // streamed size with the largest share of its slots above its floor. The
-  // experts it holds move to free slots below it, after as many of the
-  // size's experts as they outnumber those slots are evicted, those its
-  // recycling would recycle first; then no slot table names it, and no
-  // address table from the next command on. Returns the chunk's bytes; zero
-  // when every size is at its floor, while released, while a command is in
-  // flight, and where the store knows a load is unfinished (above). A
-  // reclaim that needs more calls it again. Each chunk it gives back logs a
-  // line: how long it took, the experts moved and evicted, and what the
-  // store holds after.
+  // First return any staging used for slots. Later calls return the
+  // last elastic chunk of the size furthest above its floor. Compact
+  // the slots and update the tables before releasing the buffer.
+  // Return zero at the floor, during a command or after a failed load.
   [[nodiscard]] uint64_t releaseAboveFloor();
-  // While memory is critically short: gives back every elastic chunk above
-  // each size's floor, as releaseAboveFloor() would one at a time, but in
-  // one compaction per size, which moves each expert that stays once rather
-  // than again with each chunk. Returns their bytes, zero where
-  // releaseAboveFloor() gives none; logs a line per size that shrank.
+  // Return any staging used for slots, then all remaining elastic
+  // chunks in one compaction per size. Returns the bytes released.
   [[nodiscard]] uint64_t releaseToFloor();
   // While memory is ample: takes back the next elastic chunk of the streamed
   // size with the smallest share of its slots above its floor, under
