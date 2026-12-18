@@ -553,6 +553,40 @@ int streamedExperts(MetalBackend &backend, const MoeShape &shape, const std::fil
   return failures;
 }
 
+// Consecutive blocks with different inputs but identical routers. Once
+// both loads hit, all the remaining reads are wrong guesses. Learn to
+// skip them, then route exactly the experts the store stopped fetching.
+void streamedPredictions(MetalBackend &backend, const MoeShape &shape, const std::filesystem::path &directory) {
+  const Model m = makeModel(backend, shape, Q4K, true);
+  ExpertFile file(m, directory / "experts.bin");
+  ExpertStore store(backend, file.blocks, shape,
+                    storeOptions(arenaBytes(m, shape.experts + 3) + kSpareBytes, file.blocks, shape));
+  growToCap(store);
+  std::array<BlockMoeWeights, 2> streamed{m.weights, m.weights};
+  for (uint32_t block = 0; block < 2; ++block) store.bind(block, streamed[block]);
+  const StepPlan step = decodeStep(shape, 1, 1);
+  Buffers a, b;
+  freshRows(backend, a, shape);
+  freshRows(backend, b, shape);
+  const auto first = runWeights(backend, m.weights, a, step);
+  const auto second = runWeights(backend, m.weights, b, step);
+  const auto pair = [&] {
+    require(runWeights(backend, streamed[0], a, step) == first &&
+                runWeights(backend, streamed[1], b, step) == second,
+            "an incorrect read-ahead changed the routed experts");
+  };
+  for (unsigned i = 0; i < 6; ++i) pair();
+  const auto before = store.stats().uses[1];
+  require(before.readAhead > before.prefetched, "the test did not exercise any incorrect predictions");
+  pair();
+  pair();
+  require(store.stats().uses[1].readBytes == before.readBytes, "decode kept reading the same wrong predictions");
+  require(runWeights(backend, streamed[0], a, step) == first &&
+              runWeights(backend, streamed[1], a, step) == first && store.stats().uses[1].read > before.read,
+          "the load did not fetch an expert skipped by read-ahead");
+  printf("  skipped repeated incorrect predictions and loaded on demand ok\n");
+}
+
 // A long prefill chunk's loads are recycled before the experts a decode step
 // routed: three blocks share the slots of one block and the decode step's
 // experts and three slots, and after a decode step of the last block two
@@ -2138,6 +2172,7 @@ int main(int argc, const char *argv[]) {
       MetalBackend backend(argv[1]);
       const splash::test::TemporaryDirectory directory("expert-store");
       int failures = 0;
+      streamedPredictions(backend, kShapes[1], directory.path());
       for (const MoeShape &shape : kShapes) {
         printf("%u experts, top %u, hidden %u, %u wide:\n", shape.experts, shape.expertsPerToken, shape.hiddenSize,
                shape.expertIntermediateSize);

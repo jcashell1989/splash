@@ -2700,6 +2700,20 @@ capacity takes; `--max-context` replaces it where set, a spill-capable
 target's up to 64K. A larger budget therefore never serves a shorter context
 ([memory and context](server.md#memory-and-context)).
 
+**Predicting reads** (`ExpertStore::Impl::predictedExperts`). For a
+single round, the next block's router estimates the experts the readers
+can fetch early. Qwen4 decode runs the next FFN's mix on the current
+streams, writing to the branch the preceding mix has just consumed. This
+leaves both the actual routing input and the current injection weights
+intact. Other steps predict from the current input.
+
+For each absent expert in a decode prediction, multiply its summed
+routing weights by the fraction of its predictions that needed a read.
+Start with one hit in three guesses, halve the counts at 48 observations
+and skip reads below half that starting rate. When the next block runs,
+update the estimates for every guess, including those skipped or still
+waiting. A change in the request can make them useful again.
+
 **Expert reuse** (`ExpertStore::Impl::route`). All experts of a load
 that are already resident are pinned before the load claims slots for
 its misses. At capacity, decode samples up to 64 consecutive slots from

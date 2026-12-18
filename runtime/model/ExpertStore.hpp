@@ -57,14 +57,15 @@
 // of its next round, or after a single round the next block's experts
 // that are likely routed and not resident, those the next block's router
 // picks from this block's input or an estimate of the next block's input
-// (Qwen4ExpTarget), by their summed routing weights. Predictions affect
-// only reads: the true router always decides which experts run. A long
-// chunk (rows * topK >= 3 * experts) routes nearly every expert of the next
-// block. One more host step after its last repack reads them all ahead while
-// the GPU runs this block's experts and the next block's mixing. The next
-// round stops the read-ahead and takes over the experts it routes where they
-// are, reading what the readers had not (or failed to: a read ahead of an
-// expert no step routes is no failure).
+// (Qwen4ExpTarget), by their summed routing weights. For decode, weight
+// each guess by the fraction of that expert's past guesses that proved
+// useful. Predictions affect only reads. The router still decides which
+// experts run. A long chunk (rows * topK >= 3 * experts) routes nearly
+// every expert of the next block. One more host step after its last
+// repack reads them all ahead as the GPU runs this block's experts
+// and the next block's mixing. The next round stops the read-ahead and
+// finishes any missing or failed reads of the experts it routes. A failed
+// read of an expert it does not route does not fail the load.
 //
 // The live chunks and the staging are memory the engine gives back while
 // idle (model::WeightMemory): released, every slot is free. A restore takes

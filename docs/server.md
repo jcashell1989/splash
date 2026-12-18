@@ -771,11 +771,14 @@ off` loads every expert, as a SIZE that holds them all does.
   mlx-community/Qwen3.8-Flash-Next-4bit`, its DFlash2 draft chosen as for the
   GGUF), its experts and PLE table streamed by default on a Mac that cannot
   hold its 104 GB.
-- While the GPU repacks a round or runs a layer, the next round's experts or
-  the next block's likely experts are read ahead: those the next block's
-  router picks from this block's input in a single round. After a long
-  prefill chunk's last repack, one more host step reads nearly all of the
-  next block's into the whole staging. A load takes the read-ahead over without
+- During a repack or a layer, the readers fetch the next round's experts or
+  predict the next block's routes. For a single round the next router uses
+  this block's input. Qwen4 can give it a closer estimate during decode by
+  applying the next FFN's mix to the current streams. The readers favor
+  experts that proved useful when predicted. This affects only SSD reads.
+  After a long prefill chunk's last repack, one more host step uses the
+  whole staging buffer to read the next block's absent experts. A load
+  takes the read-ahead over without
   waiting for its reads of experts it does not route, and a read ahead of an
   expert no load routes may fail without failing anything. A decode step
   loads and predicts only the experts its lanes' rows route, none of a row of

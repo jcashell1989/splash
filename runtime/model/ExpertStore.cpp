@@ -322,6 +322,19 @@ struct ExpertStore::Impl {
   // buys two more passes. A long prompt starts a new history.
   struct Reuse final {
     double last = 0, count = 0, priority = 0;
+    // How often an absent expert predicted for this block was routed.
+    // Start with one hit in three guesses. Halve a long history so the
+    // ordering can follow a change in the requests the store serves.
+    uint16_t guesses = 0, useful = 0;
+    [[nodiscard]] float confidence() const { return float(useful + 1) / (guesses + 3); }
+    void observePrediction(bool hit) {
+      if (guesses == 48) {
+        guesses /= 2;
+        useful /= 2;
+      }
+      ++guesses;
+      useful += hit;
+    }
     void record(double pass, double weight, bool restart) {
       count = weight + (restart ? 0 : count * std::exp2((last - pass) / 128));
       priority = pass + 2 * std::log2(weight * (1 + count));
@@ -422,7 +435,7 @@ struct ExpertStore::Impl {
   }
   void readPiece(const Group &group, const Piece &piece) const;
   void stage(uint32_t block, uint32_t capacity, ExpertStoreStats::Use &use);
-  std::span<const uint32_t> predictedExperts(uint32_t rows, const RoutedRows &routed);
+  std::span<const uint32_t> predictedExperts(uint32_t index, uint32_t rows, const RoutedRows &routed);
   void planAhead(uint32_t block, std::span<const uint32_t> experts, ExpertStoreStats::Use &use);
   void startAhead();
   // The host step after a long chunk's load for `use`: block `block`'s
@@ -499,6 +512,7 @@ struct ExpertStore::Impl {
   metal::MetalBuffer predictionScores, predictionRoutes, predictionWeights;
   std::vector<float> predictionSum;
   std::vector<uint32_t> everyExpert, predictionOrder;
+  uint32_t predictedBlock = kNoSlot;
   // A read-ahead (startAhead) of block `block`'s experts, one a group, on the
   // readers (`batch`), until the next round halts it (stage takes what it
   // read) and the next read-ahead retires it (retireAhead); its use counts
@@ -665,6 +679,10 @@ void ExpertStore::Impl::route(uint32_t index, std::span<const std::span<const Mo
     ++counters.resident;
   }
   use.read += pending.size();
+  // Learn even from guesses that readers skipped or had no time to
+  // start. A previously poor guess can become worth reading again.
+  if (std::exchange(predictedBlock, kNoSlot) == index && loadUse == LoadUse::Decode)
+    for (const uint32_t expert : predictionOrder) block.reuse[expert].observePrediction(waiting[expert]);
 }
 
 const ExpertStore::Impl::Group &ExpertStore::Impl::addGroup(Reads &reads, uint32_t index, uint32_t expert,
@@ -837,9 +855,11 @@ void ExpertStore::Impl::stage(uint32_t index, uint32_t capacity, ExpertStoreStat
   threadgroups[2] = 3;
 }
 
-// The next block's experts a step's prediction names for those of its `rows`
-// rows it routes, by their summed routing weights, the largest first.
-std::span<const uint32_t> ExpertStore::Impl::predictedExperts(uint32_t rows, const RoutedRows &routed) {
+// Order predictions of absent experts by summed routing weight. On decode
+// weight each by how often the block actually needed that prediction.
+std::span<const uint32_t> ExpertStore::Impl::predictedExperts(uint32_t index, uint32_t rows,
+                                                               const RoutedRows &routed) {
+  const Block &block = blocks[index];
   const auto *selected = static_cast<const uint32_t *>(predictionRoutes.contents());
   const auto *weights = static_cast<const float *>(predictionWeights.contents());
   const uint32_t routes = shape.routesPerToken();
@@ -849,7 +869,7 @@ std::span<const uint32_t> ExpertStore::Impl::predictedExperts(uint32_t rows, con
     for (uint32_t route = 0; route < shape.expertsPerToken; ++route) {
       const uint64_t at = uint64_t{row} * routes + route;
       const uint32_t expert = selected[at];
-      if (expert >= shape.experts) continue;
+      if (expert >= shape.experts || block.slot[expert] != kNoSlot) continue;
       float &sum = predictionSum[expert];
       if (sum < 0) {
         sum = 0;
@@ -857,6 +877,10 @@ std::span<const uint32_t> ExpertStore::Impl::predictedExperts(uint32_t rows, con
       }
       sum += weights[at];
     }
+  }
+  if (routed.lanes) {
+    predictedBlock = index;
+    for (const uint32_t expert : predictionOrder) predictionSum[expert] *= block.reuse[expert].confidence();
   }
   std::ranges::stable_sort(predictionOrder, std::ranges::greater{},
                            [&](uint32_t expert) { return predictionSum[expert]; });
@@ -1252,10 +1276,14 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, boo
     // A long chunk's next block is read ahead by the host step after its
     // last repack (readBlockAhead).
     if (predicted) {
-      std::vector<uint32_t> experts;
-      for (const uint32_t expert : predictedExperts(rows, routed))
-        if (blocks[index + 1].slot[expert] == kNoSlot) experts.push_back(expert);
-      planAhead(index + 1, experts, use);
+      const uint32_t next = index + 1;
+      planAhead(next, predictedExperts(next, rows, routed), use);
+      // More selective cutoffs save bytes but leave the GPU waiting
+      // for too many reads. Skip only guesses below half the prior.
+      if (routed.lanes) {
+        const Block &block = blocks[next];
+        std::erase_if(plan.experts, [&](uint32_t expert) { return block.reuse[expert].confidence() < 1.0f / 6; });
+      }
     }
   } catch (const std::exception &error) {
     abandon();
@@ -1579,7 +1607,7 @@ void ExpertStore::release() {
   // A read-ahead in flight writes into the memory released below: its
   // readers end the pieces they took, and it is forgotten.
   impl.retireAhead();
-  impl.ahead.block = impl.plan.block = kNoSlot;
+  impl.ahead.block = impl.plan.block = impl.predictedBlock = kNoSlot;
   for (Impl::Block &block : impl.blocks) {
     std::ranges::fill(block.slot, kNoSlot);
     std::ranges::fill(block.reuse, Impl::Reuse{});
