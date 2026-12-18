@@ -175,6 +175,13 @@ struct SparseRowStore::Impl {
   mutable std::mutex cacheMutex;
   uint64_t capacity = 0;
   uint64_t used = 0;
+  std::shared_ptr<std::atomic<uint64_t>> deferred;
+  // Slots fill consecutively. The index can touch any bucket from
+  // the first lookup and is committed up front. Publish only after
+  // a batch has written the new rows, ids and both recency links.
+  void publishDeferred() const {
+    if (deferred) deferred->store((capacity - used) * (table.rowBytes + 3 * sizeof(uint32_t)));
+  }
   std::unique_ptr<uint8_t[]> rows;
   std::unique_ptr<uint32_t[]> ids, previous, next, buckets;
   uint64_t bucketMask = 0;
@@ -337,6 +344,7 @@ struct SparseRowStore::Impl {
           insert(prefetch.ids[index], prefetch.rows.data() + index * table.rowBytes);
           ++read;
         }
+      publishDeferred();
     }
     prefetchRead.fetch_add(read, std::memory_order_relaxed);
     prefetchDropped.fetch_add(prefetch.ids.size() - read, std::memory_order_relaxed);
@@ -385,7 +393,7 @@ uint64_t SparseRowStore::committedBytes() const noexcept {
          workingBytes(impl_->table.rowBytes, impl_->options.prefetchRows, impl_->options.stageRows);
 }
 
-void SparseRowStore::commit() {
+void SparseRowStore::commit(std::shared_ptr<std::atomic<uint64_t>> deferred) {
   Impl &s = *impl_;
   const std::lock_guard lock(s.cacheMutex);
   const uint64_t page = static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
@@ -396,9 +404,14 @@ void SparseRowStore::commit() {
     for (uint64_t at = 0; at < bytes; at += page) values[at] = values[at];
     if (bytes) values[bytes - 1] = values[bytes - 1];
   };
-  touch(s.rows.get(), s.capacity * s.table.rowBytes);
-  for (uint32_t *array : {s.ids.get(), s.previous.get(), s.next.get()}) touch(array, s.capacity * sizeof(uint32_t));
   touch(s.buckets.get(), (s.bucketMask + 1) * sizeof(uint32_t));
+  if (!deferred) {
+    touch(s.rows.get(), s.capacity * s.table.rowBytes);
+    for (uint32_t *array : {s.ids.get(), s.previous.get(), s.next.get()}) touch(array, s.capacity * sizeof(uint32_t));
+  }
+  if (s.deferred && s.deferred != deferred) s.deferred->store(0);
+  s.deferred = std::move(deferred);
+  s.publishDeferred();
 }
 
 SparseRowStageResult SparseRowStore::stage(std::span<const uint32_t> ids, std::span<uint8_t> rows,
@@ -473,6 +486,7 @@ SparseRowStageResult SparseRowStore::stage(std::span<const uint32_t> ids, std::s
     const std::lock_guard lock(s.cacheMutex);
     for (size_t index = 0; index < s.missing.size(); ++index)
       s.insert(s.unique[s.missing[index]], s.destinations[index]);
+    s.publishDeferred();
   }
 
   SparseRowStageResult result;

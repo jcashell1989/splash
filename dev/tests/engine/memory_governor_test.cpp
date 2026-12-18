@@ -268,6 +268,26 @@ void testHostHeldBytesAreCharged() {
   require(static_cast<bool>(admit(governor, limit - held)) && !admit(governor, limit - held + 1),
           "memory governor did not charge the host memory the engine holds");
   require(governor.snapshot().chargedBytes == held, "the host memory the engine holds is not in its charge");
+  // The host has yet to count the empty slots. They reserve host
+  // headroom until touched, and the engine charges them only once.
+  HostMemory sample{3 * kGiB, 2 * kGiB, held};
+  MemoryGovernor deferred(backend, limit, hostReserve, hostReserve, [&] { return sample; }, 0, held);
+  const auto before = deferred.snapshot();
+  require(before.chargedBytes == held && before.hostSpareBytes == sample.spare &&
+              before.hostHeadroomBytes == sample.spare - held - hostReserve,
+          "empty slots changed the host measurement or were available for growth");
+  sample.spare -= held;
+  sample.deferredTableBytes = 0;
+  require(deferred.snapshot().hostHeadroomBytes == before.hostHeadroomBytes && deferred.snapshot().chargedBytes == held,
+          "cache insertions changed the headroom after the host counted them");
+  sample = {hostReserve + held, hostReserve + held, held};
+  bool refused = false;
+  try {
+    MemoryGovernor tight(backend, limit, hostReserve, hostReserve, [&] { return sample; }, 0, held);
+  } catch (const metal::MetalAllocationError &) {
+    refused = true;
+  }
+  require(refused, "empty slots spent the protected host reserve at startup");
 }
 
 // A refusal the host and the engine's limit share is the host's; an exempted in-service claim meets only the limit,

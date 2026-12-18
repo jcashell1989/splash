@@ -669,14 +669,13 @@ size with a warning.
   allocations, and the startup memory audit bounds it by the plan and counts
   it toward the hard budget beside Metal's footprint since the weights that
   serve began to load. It is not released while idle.
-- Once the weights that serve loaded, before the engine is ready, the engine
-  writes every page of the cache's rows, ids, recency links and index
-  (`SparseRowStore::commit`), so that the cache holds all of its host memory
-  from the start: the host memory the engine measures from then on, which
-  the start's checks and the expert store's growth go by, counts the whole
-  cache rather than the rows read so far. Auto's cache takes its share at
-  most; a `--ple-memory` size takes all of it. Stages and prefetches allocate their
-  working memory as they run.
+- With automatic sizing, the engine commits the hash index at startup.
+  Each new row takes host memory for its data, ID and recency links on
+  first use. The startup checks and the memory governor keep the bytes
+  of unfilled slots out of host headroom, so a short prompt saves physical
+  memory while leaving room for the entire cache. An explicit
+  `--ple-memory` size commits all slots at startup. Stages and prefetches
+  allocate their working memory as they run.
 - `/status` reports it under `streamed_table`: the table and its bytes, the
   cache's size, capacity, rows and evictions; per use (`prefill`, `decode`)
   its stages, requested and distinct rows, hits, reads, hit rate, the stages

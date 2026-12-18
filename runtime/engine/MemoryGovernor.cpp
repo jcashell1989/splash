@@ -31,7 +31,8 @@ uint64_t compressionSavings(const HostMemoryPages &pages) noexcept {
 // The host's spare memory above its spare reserve, beside `reservedBytes`
 // being allocated: the room growth no request in service needs takes from.
 uint64_t spareHeadroom(const HostMemory &host, uint64_t spareReserveBytes, uint64_t reservedBytes) noexcept {
-  return saturatingSubtract(saturatingSubtract(host.spare, spareReserveBytes), reservedBytes);
+  return saturatingSubtract(saturatingSubtract(host.spare, spareReserveBytes),
+                            saturatingAdd(reservedBytes, host.deferredTableBytes));
 }
 
 // The host's page counts and page size; false when macOS reports neither.
@@ -162,7 +163,7 @@ MemoryGovernor::MemoryGovernor(metal::MetalBackend &backend, uint64_t limitBytes
         metal::AllocationFailure::EngineBudget);
   }
   const std::optional<HostMemory> host = hostMemory_();
-  if (!host || host->available <= hostReserveBytes_) {
+  if (!host || saturatingSubtract(host->available, host->deferredTableBytes) <= hostReserveBytes_) {
     throw metal::MetalAllocationError(
         "host available memory does not satisfy the system reserve",
         metal::AllocationFailure::HostPressure);

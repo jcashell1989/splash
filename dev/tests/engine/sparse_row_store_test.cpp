@@ -184,13 +184,36 @@ void commitTakesTheCacheMemory() {
   std::vector<uint32_t> ids(1000);
   for (uint32_t i = 0; i < ids.size(); ++i) ids[i] = i * 7;
   require(f.stage(ids).readRows == ids.size(), "a store's first stage did not read its rows");
+  const auto deferred = std::make_shared<std::atomic<uint64_t>>(0);
+  f.store->commit(deferred);
   const uint64_t built = footprint();
+  const uint64_t slotBytes = rowBytes + 3 * sizeof(uint32_t);
+  require(deferred->load() == (cacheRows - ids.size()) * slotBytes,
+          "deferred rows did not account for the slots already filled");
+  f.store->prefetch(std::vector<uint32_t>{1, 2, 7});
+  f.store->drainPrefetch();
+  require(deferred->load() == (cacheRows - ids.size() - 2) * slotBytes,
+          "prefetch did not commit just its new rows");
   f.store->commit();
+  require(!deferred->load(), "an explicit commit left bytes outstanding");
   const uint64_t committed = footprint();
   const auto grown = [&](uint64_t now) { return now > before ? now - before : 0; };
   require(grown(built) < cacheBytes / 2, "a store's cache took its memory before it was committed");
   require(grown(committed) >= cacheBytes / 100 * 95, "a committed store's cache does not hold its memory");
   require(f.stage(ids).hitRows == ids.size(), "a store's cached rows were lost when it was committed");
+}
+
+void deferredSlotsFillOnce() {
+  Fixture f(64, 4);
+  const auto deferred = std::make_shared<std::atomic<uint64_t>>(0);
+  const uint64_t bytes = f.store->committedBytes();
+  f.store->commit(deferred);
+  const uint64_t empty = deferred->load();
+  require(empty && f.stage(std::vector<uint32_t>{1, 1, 2}).readRows == 2 && deferred->load() == empty / 2,
+          "the row cache charged a duplicate or a missing row");
+  require(f.stage(std::vector<uint32_t>{2, 3, 4, 5, 6}).readRows == 4 && !deferred->load() &&
+              f.store->committedBytes() == bytes,
+          "the full row cache changed its reservation or charged an eviction");
 }
 
 void stagesExactRowsOnce() {
@@ -636,6 +659,7 @@ int main() {
     // back already resident, which the footprint would not count again.
     rowBytes = 90;
     commitTakesTheCacheMemory();
+    deferredSlotsFillOnce();
     for (const uint32_t width : {90u, 170u}) {
       rowBytes = width;
       const splash::test::TemporaryDirectory directory("sparse-row-store");

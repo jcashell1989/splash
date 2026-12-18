@@ -18,6 +18,7 @@
 #import <Foundation/Foundation.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <iomanip>
@@ -52,11 +53,12 @@ uint64_t mebibytes(uint64_t bytes) noexcept { return bytes / kMiB; }
 void requireStartupHeadroom(const MemoryGovernor::HostMemoryProvider &hostMemory, uint64_t reserveBytes,
                             MemoryPressure pressure) {
   const std::optional<HostMemory> host = hostMemory();
-  if (host && host->available > reserveBytes && pressure != MemoryPressure::Critical)
+  const uint64_t available = host ? saturatingSubtract(host->available, host->deferredTableBytes) : 0;
+  if (available > reserveBytes && pressure != MemoryPressure::Critical)
     return;
   std::ostringstream why;
   if (host)
-    why << mebibytes(host->available) << " MiB reclaimable, " << mebibytes(reserveBytes)
+    why << mebibytes(available) << " MiB reclaimable, " << mebibytes(reserveBytes)
         << " MiB protected for macOS, system pressure " << memoryPressureName(pressure);
   else
     why << "reclaimable host memory cannot be measured";
@@ -746,8 +748,14 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   const auto currentPressure = [pressure = config.memoryPressure] {
     return pressure ? pressure() : MemoryPressure::Normal;
   };
-  const auto admitMetalOperation = [throwIfCancelled, currentPressure,
-                                    hostMemory = config.hostMemory, hostReserveBytes] {
+  const auto deferredTable = std::make_shared<std::atomic<uint64_t>>(0);
+  const auto hostMemory = [probe = config.hostMemory, deferredTable] {
+    const uint64_t bytes = deferredTable->load(); // Read first. Insertions during the probe can only reduce this.
+    auto host = probe();
+    if (host) host->deferredTableBytes = bytes;
+    return host;
+  };
+  const auto admitMetalOperation = [throwIfCancelled, currentPressure, hostMemory, hostReserveBytes] {
     throwIfCancelled();
     requireStartupHeadroom(hostMemory, hostReserveBytes, currentPressure());
   };
@@ -1018,6 +1026,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       // and the backend's peaks start again: the memory audit holds the load
       // that serves to its plan.
       loaded = {};
+      deferredTable->store(0);
       backend->restartPeaks();
       loaded = model::loadModel(*backend, config.modelRoot, config.model, loadOptions);
       requireLoadedModel(loaded);
@@ -1119,15 +1128,15 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   const auto planMemory = [&](uint64_t aneFfnBytes) { return planWith(stateStagingBytes, aneFfnBytes); };
 
   AneFfnModel splitModel;
-  // Charge only reserved chunks. Commit all PLE rows before the host
-  // checks at startup and during expert growth.
+  // Charge only reserved chunks. Automatic PLE slots use host memory
+  // on insertion. An explicit cache size still commits all slots.
   const auto ready = [&] {
     if (const model::ExpertStore *store = loaded.expertStore()) {
       const model::ExpertStoreStats stats = store->stats();
       hostHeldBackBytes = loadOptions.expertBorrowBytes ? 0 : stats.capBytes - stats.liveBytes;
     }
     if (model::SparseRowStore *table = loaded.streamedTable())
-      table->commit();
+      table->commit(config.pleMemory.mode == StreamedSetting::Mode::Auto ? deferredTable : nullptr);
     splitModel = aneFfnModel(*backend, loaded, operators, config.kvFormat, config.buildId, {config.cancelled, {}});
   };
 
@@ -1248,7 +1257,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     // only beyond them, and elastic state and KV never grow into them. The
     // split only moves bytes from KV to fixed runtime memory, so the governor
     // is the same with it or without.
-    auto memoryGovernor = std::make_unique<MemoryGovernor>(*backend, memoryPlan.breakdown(), config.hostMemory);
+    auto memoryGovernor = std::make_unique<MemoryGovernor>(*backend, memoryPlan.breakdown(), hostMemory);
     if (config.memoryPressure)
       memoryGovernor->setPressure(config.memoryPressure());
     // What the start allocates, the KV runway, the arenas and the warmup, is
