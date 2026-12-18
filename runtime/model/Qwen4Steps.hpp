@@ -28,8 +28,9 @@ class SparseRowStore;
 // fp32 residual streams, a mix's normalized streams, low-rank and gate rows
 // and injection weights, and the injection dots' parts and counters of a
 // mix of few rows (ops::HyperNormScratch), a decode block's branch (a
-// prefill uses its chunk's embedding buffer), the MoE's zero residual, the PLE layer's row ids, gathered rows, projections, gated
-// values and convolution inputs, and the QSA indexer's projections, prepared
+// prefill uses its chunk's embedding buffer), the MoE's zero residual, the
+// PLE layer's row ids, gathered rows, projections, gated values and convolution
+// inputs, and the QSA indexer's projections, prepared
 // queries, raw keys (a decode step's keys of every attention layer,
 // keyLayerRows rows apart, which its commit reads), scores of scoreRows rows
 // of scoreStride each, block bitmaps of maskWords words per row, and the
@@ -117,11 +118,12 @@ public:
   // each (zero: the table loads), and with a loop adapter's when `looped`.
   [[nodiscard]] static QwenTargetScratchBytes scratchBytes(const QwenTargetGeometry &geometry, uint64_t tableRowBytes,
                                                            uint32_t prefillChunks, bool looped);
-  // What the constructor allocated, scratchBytes' of its geometry.
+  // What the constructor allocated. The arena holds the layer scratch.
   [[nodiscard]] QwenTargetScratchBytes allocatedBytes() const noexcept;
 
-  // Chunk `index`'s scratch of a prefill command.
-  [[nodiscard]] Qwen4Scratch prefillScratch(uint32_t index) const;
+  // Chunk `index`'s scratch of a prefill command. Without the arena's
+  // layer scratch, bind just the fixed tensors, as for input and commit.
+  [[nodiscard]] Qwen4Scratch prefillScratch(uint32_t index, const metal::MetalBuffer &layer = {}) const;
   // Writes the PLE rows and QSA blocks of chunk `index`'s sequences and,
   // when the table streams, stages the chunk's PLE rows. Returns each
   // sequence's blocks.
@@ -138,7 +140,7 @@ public:
 
   // The scratch of a decode step's first `rows` rows, which a step's forward
   // takes at its most rows, a verify block's a lane (Qwen4ExpTarget).
-  [[nodiscard]] Qwen4Scratch verifyScratch(uint32_t rows) const;
+  [[nodiscard]] Qwen4Scratch verifyScratch(uint32_t rows, const metal::MetalBuffer &layer = {}) const;
   // Writes batch lane `lane`'s inputs of its verify rows from `position` on:
   // the tokens before them and the records of the QSA blocks a path of a
   // verify block's most rows from it may complete; when the table streams,
@@ -195,8 +197,7 @@ private:
   uint64_t pleRowBytes_ = 0;
   bool looped_ = false;
   // The prefill buffer holds its fixed tensors, one per chunk for
-  // carried tensors, and the transient mix and selection workspace
-  // shared by both kinds of step. The chunks' QSA blocks follow from
+  // carried tensors. The chunks' QSA blocks follow from
   // prefillBlocksOffset_. The decode buffer holds its fixed tensors,
   // each lane's QSA blocks from decodeBlocksOffset_ and the tokens
   // before its rows from decodePriorOffset_.

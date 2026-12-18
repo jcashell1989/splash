@@ -1097,6 +1097,13 @@ void checkTargetArenaTransientAliasing(const char *name, const model::LoadedMode
     const model::TargetArenaLayout layout = model::targetArenaLayout(geometry.target, shape);
     require(layout.bytes == model::TargetArena::bytes(geometry.target, shape),
             std::string(name) + " " + kind + ": target arena bytes disagree with its layout");
+    const auto tensorSize = [&](model::TargetTensor tensor) { return layout.sizes[static_cast<uint32_t>(tensor)]; };
+    require(bool(tensorSize(model::TargetTensor::Hidden1)) == geometry.target.mixersAddToHidden() &&
+                tensorSize(model::TargetTensor::Normalized) == tensorSize(model::TargetTensor::Hidden0),
+            std::string(name) + " " + kind + ": wrong number or size of hidden row buffers");
+    require(tensorSize(model::TargetTensor::LayerScratch) == shape.layerScratch &&
+                bool(shape.layerScratch) == !geometry.target.mixersAddToHidden(),
+            std::string(name) + " " + kind + ": wrong layer workspace");
     uint64_t unaliased = 0;
     std::array<uint64_t, static_cast<uint32_t>(model::TargetPhase::Count)> phaseBytes{};
     for (uint32_t i = 0; i < model::targetTensorCount; ++i) {
@@ -1200,7 +1207,7 @@ int main() {
     checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {206'651'392, 200'032'256},
                               {320'421'888, 307'544'064, 307'380'224});
     checkArenasHoldTheirLanes("Qwen3.8-Flash-Next", loadedModel<model::Qwen4ExpWeights>(),
-                              {317'767'680, 309'837'824}, {709'443'584, 693'059'584, 693'059'584});
+                              {317'669'376, 309'739'520}, {513'196'032, 496'812'032, 496'812'032});
     checkArenasHoldTheirLanes("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>(),
                               {131'727'360, 128'401'408}, {598'278'144, 590'446'592, 590'233'600});
     checkShardedSelectionScratch();

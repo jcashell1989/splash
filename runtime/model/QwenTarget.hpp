@@ -313,6 +313,8 @@ struct QwenTargetPrefillBuffers final {
   ops::LinearScratch linearScratch{};
   std::array<metal::MetalBuffer, 2> hidden;
   metal::MetalBuffer normalized;
+  // Transient work between mixer and FFN passes (TargetPhase::Layer).
+  metal::MetalBuffer layerScratch;
   metal::MetalBuffer captured;
   metal::MetalBuffer gdnPacked;
   metal::MetalBuffer gdnQueries;
@@ -444,6 +446,9 @@ struct QwenTargetFoldBuffers final {
 struct QwenTargetScratchBytes final {
   uint64_t prefill = 0;
   uint64_t decode = 0;
+  // Additional scratch overlaid with each arena's mixer and FFN passes.
+  uint64_t prefillLayer = 0;
+  uint64_t decodeLayer = 0;
 };
 
 // A layer's FFN, of one kind: its MoE block, null for a dense FFN, and its

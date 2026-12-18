@@ -16,8 +16,11 @@ std::array<uint64_t, targetTensorCount> targetTensorBytes(const QwenTargetGeomet
   // Each of a chunk's sequences stages its rows in whole KV blocks
   // (ops::PagedAttention), the last of each block's rows unused.
   const uint64_t stagedRows = rows + uint64_t{shape.lanes} * (kTileRows - 1);
+  put(TargetTensor::LayerScratch, shape.layerScratch);
   put(TargetTensor::Hidden0, bytesFor<uint16_t>(rows * target.hiddenSize));
-  put(TargetTensor::Hidden1, bytesFor<uint16_t>(rows * target.hiddenSize));
+  // A hyper-connected layer carries its streams separately. Its
+  // final mix reuses the last FFN input (Qwen4ExpTarget::addPrefillEnd).
+  if (target.mixersAddToHidden()) put(TargetTensor::Hidden1, bytesFor<uint16_t>(rows * target.hiddenSize));
   put(TargetTensor::Normalized, bytesFor<uint16_t>(rows * target.hiddenSize));
   // The GDN layers' scratch, which a target without them has none of.
   const uint64_t gdnRows = target.stateLayout.layers ? rows : 0;
@@ -80,7 +83,8 @@ TargetRows prefillTargetRows(const RuntimeGeometry &geometry, const ops::Executi
                    // Any one sequence's splits: a chunk's sequences share the
                    // workspace in turn where they do not fit together.
                    .attention = attentionWorkspace(geometry, operators, ops::StepKind::Prefill),
-                   .moe = {}};
+                   .moe = {},
+                   .layerScratch = geometry.targetScratch.prefillLayer};
   if (target.ffnKind == QwenFfnKind::SparseMoe)
     shape.moe = operators.moeWorkspace(target.moeShape(), target.moeRouterFormat, kPrefillRows, ops::StepKind::Prefill);
   return shape;
@@ -97,7 +101,8 @@ TargetRows decodeTargetRows(const RuntimeGeometry &geometry, const ops::Executio
                    .chunkRows = decodeStorageRows(geometry.target.lanes),
                    .lanes = geometry.target.lanes,
                    .attention = {lane.partialsBytes * geometry.target.lanes, lane.statisticsBytes * geometry.target.lanes},
-                   .moe = {}};
+                   .moe = {},
+                   .layerScratch = geometry.targetScratch.decodeLayer};
   if (target.ffnKind == QwenFfnKind::SparseMoe)
     shape.moe = operators.moeWorkspace(target.moeShape(), target.moeRouterFormat, target.stepRows(),
                                      ops::StepKind::Decode);

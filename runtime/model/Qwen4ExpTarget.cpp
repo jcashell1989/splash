@@ -146,17 +146,18 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
     step.indexOffsets = offsets;
     step.rangeFirst = layers.first;
     step.rangeEnd = layers.end;
+    if (!step.buffers.layerScratch) throw std::logic_error("missing Qwen4 layer scratch");
     if (const QwenTargetDecodeBuffers *d = step.decode) {
       // A decode step's inputs are its lanes' (prepareVerifyLane,
       // addVerifyInput): the QSA blocks a lane's rows may complete from its
       // position.
-      step.scratch = steps_.verifyScratch(decodeStorageRows(geometry_.lanes));
+      step.scratch = steps_.verifyScratch(decodeStorageRows(geometry_.lanes), step.buffers.layerScratch);
       std::array<uint32_t, ExecutionLimits::maximumBatchWidth> positions{};
       for (uint32_t lane = 0; lane < d->step.lanes; ++lane)
         positions[lane] = static_cast<uint32_t>(step.chunks[lane].committed_tokens);
       step.laneBlocks = steps_.verifyBlocks(std::span(positions).first(d->step.lanes));
     } else {
-      step.scratch = steps_.prefillScratch(index);
+      step.scratch = steps_.prefillScratch(index, step.buffers.layerScratch);
       // Init consumes the embeddings before any layer runs. Keep each
       // chunk's branch there until the next layer's first mix can fold it
       // into the streams, even while the other chunks run their experts.
@@ -396,8 +397,10 @@ metal::MetalBuffer Qwen4ExpTarget::addPrefillEnd(PrefillStep &step) const {
             addMix(step, weights_.finalHyper, d->finalHidden, combines, head));
     return d->finalHidden;
   }
-  addMix(step, weights_.finalHyper, step.buffers.hidden[1], combines);
-  return step.buffers.hidden[1];
+  // All chunks have finished their last expert pass. Each holds its
+  // own normalized rows, now free to carry its output to the head.
+  addMix(step, weights_.finalHyper, step.buffers.normalized, combines);
+  return step.buffers.normalized;
 }
 
 // The indexer projects every sequence's rows in one dispatch, by the chunk's

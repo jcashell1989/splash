@@ -249,6 +249,7 @@ enum class TargetTensor : uint32_t {
   Hidden0,
   Hidden1,
   Normalized,
+  LayerScratch,
   GdnPacked,
   GdnQueries,
   GdnKeys,
@@ -293,6 +294,7 @@ struct TargetRows final {
   uint32_t lanes = ExecutionLimits::defaultLanes;
   ops::AttentionWorkspace attention{};
   ops::MoeWorkspace moe{};
+  uint64_t layerScratch = 0;
 };
 
 // Whether a target tensor's rows outlive a layer of a prefill group, which
@@ -335,11 +337,16 @@ struct TargetRows final {
 // once the other chunks' mixers ran, must not be overlaid: it is Carried, a
 // group tensor (targetGroupTensor). Each tensor names its phase, a MoE scratch
 // field by name, and a tensor that names none does not compile.
-enum class TargetPhase : uint8_t { Carried, Gdn, Attention, DenseFfn, MoeFfn, Count };
+// A family's layer scratch (e.g. Qwen4's mixes and block selection)
+// runs between the other passes. Each must consume its inputs before
+// another starts. In particular, the lists attention reads stay separate.
+enum class TargetPhase : uint8_t { Carried, Gdn, Attention, DenseFfn, MoeFfn, Layer, Count };
 
 [[nodiscard]] constexpr TargetPhase targetTensorPhase(TargetTensor tensor) {
   if (targetGroupTensor(tensor)) return TargetPhase::Carried;
   switch (tensor) {
+  case TargetTensor::LayerScratch:
+    return TargetPhase::Layer;
   case TargetTensor::GdnPacked:
   case TargetTensor::GdnQueries:
   case TargetTensor::GdnKeys:

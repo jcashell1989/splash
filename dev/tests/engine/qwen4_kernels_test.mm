@@ -2290,23 +2290,30 @@ void qsaScratchCoversWindow(MetalBackend &backend) {
     const auto covers = [&](std::string_view family, const model::Qwen4ExpWeights &targetWeights,
                             const model::QwenTargetGeometry &geometry, uint32_t window, uint64_t &nativeScores) {
       const model::Qwen4Steps steps(targetWeights, geometry, backend, 1);
-      const model::Qwen4Scratch prefill = steps.prefillScratch(0), verify = steps.verifyScratch(geometry.stepRows());
+      const auto bytes = model::Qwen4Steps::scratchBytes(geometry, 0, 1, false);
+      const MetalBuffer prefillLayer = scratch(backend, bytes.prefillLayer);
+      const MetalBuffer decodeLayer = scratch(backend, bytes.decodeLayer);
+      const auto prefill = steps.prefillScratch(0, prefillLayer);
+      const auto verify = steps.verifyScratch(geometry.stepRows(), decodeLayer);
       const uint64_t scores = uint64_t{prefill.scoreRows} * prefill.scoreStride;
       const auto separate = [](const MetalBuffer &a, const MetalBuffer &b) {
         const auto first = reinterpret_cast<uintptr_t>(a.contents()), second = reinterpret_cast<uintptr_t>(b.contents());
         return first + a.sizeBytes() <= second || second + b.sizeBytes() <= first;
       };
       for (const auto *s : {&prefill, &verify}) {
-        check(!separate(s->normalized, s->indexerQuery) && separate(s->qsaScores, s->qsaMask) &&
+        check(!separate(s->gate, s->indexerQuery) && separate(s->qsaScores, s->qsaMask) &&
+                  !separate(s->normalized, s->pleRows) && separate(s->normalized, s->gate) &&
+                  separate(s->pleRows, s->gate) && separate(s->pleValue, s->gate) &&
                   separate(s->gate, s->pleGated) && separate(s->pleConvolution, s->qsaScores) &&
                   separate(s->pleConvolution, s->normalized) && separate(s->qsaKeys, s->pleGated),
               "QSA reuses mix scratch and preserves convolution and key history");
       }
-      check(prefill.normalized.contents() == verify.normalized.contents() &&
-                prefill.qsaScores.contents() != nullptr && !separate(prefill.qsaScores, verify.qsaScores) &&
-                separate(prefill.streams, verify.streams) && separate(prefill.pleIndices, verify.pleIndices) &&
-                separate(prefill.qsaScores, verify.qsaKeys) && separate(prefill.zeros, verify.qsaScores),
-            "prefill and verify share only transient mix and selection workspace");
+      for (const auto &[step, layer] : {std::pair{prefill, prefillLayer}, std::pair{verify, decodeLayer}})
+        check(!separate(step.gate, layer) && !separate(step.qsaScores, layer) &&
+                  separate(step.qsaLists, layer) && separate(step.qsaListCounts, layer) &&
+                  separate(step.qsaKeys, layer) && separate(step.pleConvolution, layer) &&
+                  separate(step.streams, layer) && separate(step.zeros, layer) && separate(step.normCounters, layer),
+              "the layer workspace preserves the lists for attention and the step's history");
       if (!nativeScores) nativeScores = scores;
       const std::string name = std::string(family) + "'s " + std::to_string(window) + "-token window";
       check(geometry.contextTokens() == window && selects(prefill, kChunk, {window - kChunk}) &&
@@ -2330,8 +2337,9 @@ void qsaScratchCoversWindow(MetalBackend &backend) {
     covers(model::kQwen4_35BLayout.family, qwen4Weights, qwen4, model::kQwen4_35BLayout.nativeContextTokens,
            qwen4Scores);
     const model::Qwen4Steps steps(weights, native, backend, 1);
-    check(!selects(steps.prefillScratch(0), kChunk, {1'010'000 - kChunk}) &&
-              !lists(steps.prefillScratch(0), kChunk, {1'010'000 - kChunk}),
+    const auto bytes = model::Qwen4Steps::scratchBytes(native, 0, 1, false);
+    const auto prefill = steps.prefillScratch(0, scratch(backend, bytes.prefillLayer));
+    check(!selects(prefill, kChunk, {1'010'000 - kChunk}) && !lists(prefill, kChunk, {1'010'000 - kChunk}),
           "QSA scratch of the native window refuses the rows of YaRN's");
   }
   // A step of five lanes, 80 rows, past one decode tile: every per-row
