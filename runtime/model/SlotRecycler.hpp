@@ -54,7 +54,8 @@ public:
   // load's. Throws std::runtime_error when every slot holds a key the load
   // uses.
   [[nodiscard]] uint32_t claim(uint64_t key, uint64_t load, bool chunk);
-  // `slot` holds no key (a failed load claimed it): the first claimed.
+  // Return a slot after a failed load or an explicit eviction. The
+  // next claim takes it first.
   void free(uint32_t slot);
   // Every slot free, and no ghost.
   void reset();
@@ -73,6 +74,7 @@ public:
                const std::function<void(uint32_t, uint32_t)> &moved);
 
   [[nodiscard]] uint32_t size() const noexcept { return static_cast<uint32_t>(list_.size()); }
+  [[nodiscard]] bool full() const noexcept { return free_.empty(); }
   // The claims, not a scan's, of a key T1 or T2 gave up lately.
   [[nodiscard]] uint64_t ghostHits() const noexcept { return ghostHits_; }
   // The keys T1 and T2 gave up lately (|B1| + |B2|), at most size().

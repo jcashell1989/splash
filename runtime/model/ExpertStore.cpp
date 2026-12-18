@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <exception>
 #include <iomanip>
@@ -307,6 +308,7 @@ struct ExpertStore::Impl {
     uint32_t loadGroups = 0;
     // Which slot a load's missing expert takes.
     SlotRecycler recycling{0};
+    uint32_t hand = 0; // next slot to sample on a miss
     std::vector<uint32_t> ownerBlock, ownerExpert; // kNoSlot when free
 
     // Its slots above its floor, as many as its live chunks hold, or `live`.
@@ -315,11 +317,23 @@ struct ExpertStore::Impl {
       return chunkLayout.first(live) - chunkLayout.first(chunkLayout.floorChunks);
     }
   };
+  // Reuse follows the expert across eviction and compaction. In units
+  // of one pass over the blocks, each doubling of the recent count
+  // buys two more passes. A long prompt starts a new history.
+  struct Reuse final {
+    double last = 0, count = 0, priority = 0;
+    void record(double pass, double weight, bool restart) {
+      count = weight + (restart ? 0 : count * std::exp2((last - pass) / 128));
+      priority = pass + 2 * std::log2(weight * (1 + count));
+      last = pass;
+    }
+  };
   struct Block final {
     uint32_t size = 0;
     gguf::StreamedExperts experts;
     std::vector<uint32_t> slot; // each expert's, kNoSlot when not resident
     uint32_t resident = 0;      // the experts that have a slot
+    std::vector<Reuse> reuse;
     // Its router, shared-expert gate and selection bias (bind), which
     // predict its routes.
     ops::QuantizedSegment router, scalarGate;
@@ -363,6 +377,7 @@ struct ExpertStore::Impl {
             uint32_t round, uint32_t rounds, const RoutedRows &routed);
   void route(uint32_t block, std::span<const std::span<const MoeTileDescriptor>> parts, uint32_t rows,
              LoadUse loadUse);
+  void preferColdSlot(Size &size, uint32_t index, LoadUse use);
   // Whether a load of `rows` rows is a long chunk's, which routes nearly
   // every expert of its block.
   [[nodiscard]] bool longChunk(uint32_t rows) const noexcept {
@@ -556,6 +571,37 @@ void ExpertStore::Impl::evict(Size &size, uint32_t slot) {
   --counters.resident;
 }
 
+// The next visit to a block is predictable. A short prompt may route
+// much of a block, so recycle the farthest block's coldest expert.
+// Decode routes a small subset: favor recent reuse, discounting it by
+// up to four passes for a block just visited. Fall back to ARC if the
+// sample is pinned. A long scan leaves so few slots to choose from
+// that sampling could displace decode hits. Leave it to ARC throughout.
+void ExpertStore::Impl::preferColdSlot(Size &size, uint32_t index, LoadUse use) {
+  if (!size.recycling.full()) return;
+  const uint32_t held = size.recycling.size();
+  const auto count = static_cast<uint32_t>(blocks.size());
+  const bool prefill = use == LoadUse::Prefill;
+  const double distanceCost = prefill ? 0 : 4.0 / count;
+  uint32_t victim = kNoSlot, farthest = 0;
+  double lowest = std::numeric_limits<double>::max();
+  for (uint32_t i = 0; i < std::min(held, prefill ? 256U : 64U); ++i) {
+    if (size.hand >= held) size.hand = 0;
+    const uint32_t slot = size.hand++;
+    if (size.recycling.pinned(slot, serial)) continue;
+    const uint32_t owner = size.ownerBlock[slot];
+    const uint32_t distance = owner > index ? owner - index : count - index + owner;
+    if (prefill && distance < farthest) continue;
+    const double priority = blocks[owner].reuse[size.ownerExpert[slot]].priority - distanceCost * distance;
+    if ((prefill && distance > farthest) || priority < lowest) {
+      farthest = distance;
+      lowest = priority;
+      victim = slot;
+    }
+  }
+  if (victim != kNoSlot) size.recycling.free(victim);
+}
+
 // Routes block `index`'s load: the experts its tiles name, each once; those
 // resident keep their slots, and the others claim one each, in expert order
 // (stage reads consecutive experts together).
@@ -566,11 +612,10 @@ void ExpertStore::Impl::route(uint32_t index, std::span<const std::span<const Mo
   Size &size = sizes[block.size];
   const bool chunk = longChunk(rows);
   // A prompt can touch most of a block well before the long scan.
-  // Keep promoting its common experts, but treat experts routed less
-  // than the uniform mean as scan traffic. Tiles of one expert can be
-  // split across a load's parts. Decode keeps ordinary ARC recency.
+  // Only promote experts routed at least twice as often as the uniform
+  // mean. Count across all parts: an expert can have tiles in several.
   const uint64_t routes = uint64_t{rows} * shape.expertsPerToken;
-  const bool mixed = loadUse == LoadUse::Prefill && !chunk && routes > shape.experts;
+  const bool mixed = loadUse == LoadUse::Prefill && routes > shape.experts;
   if (mixed) {
     routeCounts.assign(shape.experts, 0);
     for (const auto tiles : parts)
@@ -578,10 +623,11 @@ void ExpertStore::Impl::route(uint32_t index, std::span<const std::span<const Mo
         if (tile.expert < shape.experts) routeCounts[tile.expert] += tile.rows;
   }
   const auto scan = [&](uint32_t expert) {
-    return chunk || (mixed && uint64_t{routeCounts[expert]} * shape.experts < routes);
+    return chunk || (mixed && uint64_t{routeCounts[expert]} * shape.experts < 2 * routes);
   };
   ++serial;
   pendingBlock = index;
+  const double pass = double(serial) / blocks.size();
   // Every routed expert's slot, for the passes after the load.
   uint32_t *loadTable = static_cast<uint32_t *>(loadTables.contents()) + uint64_t{index} * shape.experts;
   for (std::span<const MoeTileDescriptor> tiles : parts)
@@ -591,6 +637,11 @@ void ExpertStore::Impl::route(uint32_t index, std::span<const std::span<const Mo
       if (expert >= shape.experts || routedIn[expert] == serial) continue;
       routedIn[expert] = serial;
       ++use.routed;
+      // A broad prefill touches even the rarest experts. Downweight
+      // those routes instead of giving each a whole decode hit.
+      const double weight =
+          mixed ? std::min(1.0, double(std::max(1U, routeCounts[expert])) * shape.experts / (4.0 * routes)) : 1.0;
+      block.reuse[expert].record(pass, weight, chunk && mixed);
       if (const uint32_t slot = block.slot[expert]; slot != kNoSlot) {
         size.recycling.touch(slot, serial, scan(expert));
         loadTable[expert] = slot;
@@ -602,6 +653,7 @@ void ExpertStore::Impl::route(uint32_t index, std::span<const std::span<const Mo
   std::ranges::sort(pending);
   uint32_t *table = static_cast<uint32_t *>(tables.contents()) + uint64_t{index} * shape.experts;
   for (auto &[expert, slot] : pending) {
+    if (loadUse == LoadUse::Decode || !chunk) preferColdSlot(size, index, loadUse);
     slot = size.recycling.claim(uint64_t{index} << 32 | expert, serial, scan(expert));
     evict(size, slot);
     size.ownerBlock[slot] = index;
@@ -1235,7 +1287,8 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
   impl.checks = std::move(streamed.checks);
   for (uint32_t block = 0; block < streamed.blocks.size(); ++block)
     impl.blocks.push_back(
-        {.experts = std::move(streamed.blocks[block]), .slot = std::vector<uint32_t>(shape.experts, kNoSlot)});
+        {.experts = std::move(streamed.blocks[block]), .slot = std::vector<uint32_t>(shape.experts, kNoSlot),
+         .reuse = std::vector<Impl::Reuse>(shape.experts)});
   const uint32_t blocks = static_cast<uint32_t>(impl.blocks.size());
   const uint64_t minimum = minimumBytesOf(geometry, blocks, shape);
   if (options.memoryBytes < minimum)
@@ -1528,6 +1581,7 @@ void ExpertStore::release() {
   impl.ahead.block = impl.plan.block = kNoSlot;
   for (Impl::Block &block : impl.blocks) {
     std::ranges::fill(block.slot, kNoSlot);
+    std::ranges::fill(block.reuse, Impl::Reuse{});
     block.resident = 0;
   }
   std::fill_n(static_cast<uint32_t *>(impl.tables.contents()), impl.tables.sizeBytes() / sizeof(uint32_t),
@@ -1537,6 +1591,7 @@ void ExpertStore::release() {
     for (uint32_t chunk = 0; chunk < size.chunks.liveChunks(); ++chunk) impl.backend.releaseMemory(size.buffers[chunk]);
     std::ranges::fill(size.ownerBlock, kNoSlot);
     std::ranges::fill(size.ownerExpert, kNoSlot);
+    size.hand = 0;
     size.recycling.reset();
   }
   impl.backend.releaseMemory(impl.staging);

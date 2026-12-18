@@ -160,9 +160,10 @@ void replacesFreedFrequentSlot() {
   slots.touch(frequent, 2, false);
   static_cast<void>(slots.claim(11, 3, false));
   static_cast<void>(slots.claim(12, 4, false));
-  require(slots.ghosts() == 1, "the recent key left no ghost");
+  require(slots.full() && slots.ghosts() == 1, "the recent key left no ghost in the full store");
   slots.free(frequent);
-  require(slots.claim(13, 5, false) == frequent && !slots.ghosts(),
+  require(!slots.full(), "a freed frequent slot was unavailable");
+  require(slots.claim(13, 5, false) == frequent && slots.full() && !slots.ghosts(),
           "a freed frequent slot overfilled the recent list and its ghosts");
 }
 

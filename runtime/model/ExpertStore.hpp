@@ -21,11 +21,11 @@
 // addresses, which the backend writes per dispatch and declares resident
 // once per encoder (metal::AddressTable); each chunk an encoder makes
 // resident costs GPU time, so they are few. A size of several blocks
-// streams: its slots are recycled across its blocks by adaptive replacement
-// (SlotRecycler), which keeps the experts decode steps route again and
-// again, and recycles a long prefill chunk's loads first. Before that
-// scan, it also recycles the prompt's below-average routes first when
-// the prompt has more routes than a block has experts. A size of one
+// streams: its slots are recycled across blocks. A miss samples unpinned
+// slots, favoring reuse in upcoming blocks. Short prompts favor the next
+// blocks first, decode discounts reuse by distance. Adaptive replacement
+// in SlotRecycler handles long prompt scans and a sample with no
+// candidate. A size of one
 // block (a layer whose experts take formats no other layer's do, as a
 // dynamic quantization leaves some) holds every one of its experts, in its
 // floor chunk alone: they are read when the store is built or restored, and

@@ -2700,6 +2700,21 @@ capacity takes; `--max-context` replaces it where set, a spill-capable
 target's up to 64K. A larger budget therefore never serves a shorter context
 ([memory and context](server.md#memory-and-context)).
 
+**Expert reuse** (`ExpertStore::Impl::route`). All experts of a load
+that are already resident are pinned before the load claims slots for
+its misses. At capacity, decode samples up to 64 consecutive slots from
+a moving cursor. Reuse decays by half in 128 passes over the blocks.
+Each doubling of the recent count plus one is worth two more passes,
+and a block due later in the pass gets up to four passes less credit.
+A short prompt considers up to 256 slots, choosing the most distant
+block first. Once the prompt routes more times than a block has experts,
+each expert's count is weighted by its share of routes, up to a full
+hit at four times the uniform mean. A long scan (at least three routes
+per expert on average) starts fresh counts for the experts it touches
+and uses `SlotRecycler`'s scan order. The recycler also selects a victim
+if the sample was entirely pinned. No prediction can change the experts
+a row runs, their weights or the order of its sum.
+
 **Store floor and regrowth** (`expertFloorShare` in
 `runtime/engine/StreamedMemoryPlan.hpp`, `MemoryLedger::grow`). The expert
 store's floor covers its reservation where the run can spill, otherwise
