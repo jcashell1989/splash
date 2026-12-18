@@ -715,7 +715,7 @@ other layer shares; the engine refuses a SIZE below that, and `--expert-memory
 off` loads every expert, as a SIZE that holds them all does.
 
 - With streamed experts, the server validates the vision tower at startup
-  and releases its weights after warmup. The first image that needs
+  and releases its weights before warmup. The first image that needs
   encoding reloads those weights as part of request admission. The store
   can return chunks to make room. Once the last image finishes encoding,
   the tower and its scratch stay available for ten seconds, then return

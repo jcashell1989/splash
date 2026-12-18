@@ -4995,11 +4995,9 @@ WarmupStepResult Runtime::warmupPrefill(uint32_t rows) {
     // So each prefill warmup also creates the pipelines of its chunk after the
     // longest history.
     impl_->prepareLongestPrefill(impl_->request(id), rows);
-    // No warmup encodes an image, as a prompt with one does: a model's first
-    // image created its tower's pipelines while serving. So each prefill
-    // warmup of a model with vision also creates, encoding none, those an
-    // image of any size encodes with.
-    if (impl_->model.descriptor.hasVision())
+    // A streamed model prepared the pipelines before deferring its tower.
+    // Other models prepare them here, without encoding an image.
+    if (impl_->model.descriptor.hasVision() && !(impl_->model.images && impl_->model.images->deferredBytes()))
       ops::ImageEncoder::preparePipelines(impl_->backend, impl_->model.vision.tensors);
     end(id);
   } catch (...) {

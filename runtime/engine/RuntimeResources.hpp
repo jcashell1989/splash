@@ -373,8 +373,8 @@ public:
   [[nodiscard]] std::optional<model::KvBlockCacheStats> kvBlockCacheStats() const;
   [[nodiscard]] std::optional<model::KvHistoryStreamStats> kvHistoryStreamStats() const;
 
-  // After warmup and its memory audit, a streamed model can give back
-  // its vision weights until an image needs encoding.
+  // A streamed model can return its validated tower before warmup.
+  // The first image admission restores it.
   void deferVisionWeights();
   [[nodiscard]] model::RuntimeContext modelContext();
   // What the engine gives back while idle (NativeLoopConfig::weights): the

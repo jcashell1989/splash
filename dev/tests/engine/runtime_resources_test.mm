@@ -2555,7 +2555,10 @@ void testDenseRuntimeBoundary(const char *metallibPath) {
 void testStreamedRuntimeBoundary(RuntimeResourcesConfig moe) {
   moe.maximumMemoryBytes = startStreamed(moe).minimumRequired - 1;
   const std::unique_ptr<RuntimeResources> resources = RuntimeResources::create(moe, 0);
+  resources->deferVisionWeights();
   const std::unique_ptr<model::Runtime> runtime = runtimeOf(*resources);
+  require(!resources->actualMemoryReport(runtime->actualRuntimeMemory()).visionWeightsBytes,
+          "the memory audit charged the deferred tower as resident");
   require(resources->streamedExpertStats().has_value(), "the MoE start did not stream its experts");
   require(runtime->commandLimits() == model::CommandLimits{.commandRows = 4 * kChunk,
                                                            .layers = kMoeLayers,
@@ -2574,7 +2577,6 @@ void testStreamedRuntimeBoundary(RuntimeResourcesConfig moe) {
           "the store, which the lanes in service read through, is a pool a start may take, or its vision's are not");
   // The tower is needed only between image admission and the last encode.
   // Keep it through a short pause, without keeping it for the full model timeout.
-  resources->deferVisionWeights();
   const auto &images = resources->modelContext().model.images;
   const uint64_t tower = images->deferredBytes();
   require(tower && !images->released(), "the streamed model kept the vision tower");

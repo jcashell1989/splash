@@ -1563,8 +1563,10 @@ bool RuntimeResources::closePersistentCache() {
 }
 
 void RuntimeResources::deferVisionWeights() {
-  if (model_.expertStore() && !model_.vision.files.empty())
+  if (model_.expertStore() && !model_.vision.files.empty()) {
+    ops::ImageEncoder::preparePipelines(*backend_, model_.vision.tensors);
     model_.images->deferLast(model_.vision.files.back().relativePath);
+  }
 }
 
 model::RuntimeContext RuntimeResources::modelContext() {
@@ -1631,7 +1633,7 @@ ActualMemoryReport RuntimeResources::actualMemoryReport(
   ActualMemoryReport report;
   report.targetWeightsBytes = model_.targetActualAllocatedBytes();
   report.draftWeightsBytes = model_.draft.actualAllocatedBytes;
-  report.visionWeightsBytes = model_.vision.actualAllocatedBytes;
+  report.visionWeightsBytes = model_.images && model_.images->deferredBytes() ? 0 : model_.vision.actualAllocatedBytes;
   report.stateAllocatedBytes = modelMemory.stateActualAllocatedBytes;
   report.sharedPrefillBytes = modelMemory.sharedPrefillActualAllocatedBytes;
   report.sharedDecodeBytes = modelMemory.sharedDecodeActualAllocatedBytes;
