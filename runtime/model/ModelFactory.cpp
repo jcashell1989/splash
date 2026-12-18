@@ -1,4 +1,5 @@
 #include "ModelFactory.hpp"
+#include "Checked.hpp"
 #include "model/DraftCheckpoint.hpp"
 #include "model/ExpertStore.hpp"
 #include "model/GgufTarget.hpp"
@@ -99,8 +100,12 @@ namespace {
 TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, const std::filesystem::path &root,
                          const ModelDescriptor &descriptor, const ModelLoadOptions &options) {
   // The weights that stream from their files read on the engine's readers.
-  const ExpertStoreOptions experts{.memoryBytes = options.expertMemoryBytes,
-                                   .floorBytes = options.expertFloorBytes,
+  const uint64_t reserved = options.expertMemoryBytes;
+  const uint64_t loan = options.expertBorrowBytes;
+  if (loan && (!reserved || options.expertFloorBytes))
+    throw std::invalid_argument("only an automatic expert store can borrow memory");
+  const ExpertStoreOptions experts{.memoryBytes = checkedAdd(reserved, loan, "expert store capacity"),
+                                   .floorBytes = loan ? reserved : options.expertFloorBytes,
                                    .floorShare = options.expertFloorShare,
                                    .readers = options.readers};
   TargetWeights target = std::visit(

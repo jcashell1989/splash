@@ -2543,8 +2543,8 @@ take is skipped, not a stop:
    reads of the blocks it releases, the lowest-ranked lane first, and for a
    claim that waits those whose copies land
    ([releases](#memory-rules)); then the claimant's own conversion to Spill.
-6. Pool units above their floors: the expert store's chunks, top chunk first,
-   and the hot block cache's extents while a lane reads above its floor.
+6. Reserved expert chunks above the floor, top chunk first, and the hot
+   block cache's extents while a lane reads above its floor.
 7. Units another request uses.
 8. The pooled state buffers the next lane starts from, whose start then
    allocates them again, for in-service KV that can wait: the memory plan

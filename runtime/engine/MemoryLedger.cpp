@@ -379,24 +379,12 @@ struct MemoryLedger::Run final {
   bool costly = false;
 };
 
-// The one order units are counted and taken in: memory nothing needs that
-// frees now (the cache's units that need no write, by its walk); the units of
-// pools that cost only their rebuild; the cache's units that need a write
-// (Victim::write), a state the idle staging buffer writes, which frees at
-// once, and what frees once a write lands; borrowed chunks before any
-// active lane spills; the command between its passes,
-// the pages whose copies landed of the Spill lanes the claim releases, which
-// cost those lanes their blocks' reads, and the claimant's own conversion to
-// Spill; the other pools' units (the expert store's chunks, top first) down
-// to their floors, which cost reads while they stay away; what another
-// request uses, since its state in use costs it a re-prefill of its whole
-// prompt while a store chunk costs only reads until it regrows; last the
-// pooled buffers the next lane starts from, which the claim takes only once
-// nothing else in its reach is left. Within a stage the source registered
-// first goes first, then the pools; each source's own order is kept. What the
-// claim may not take (TakeRights) is left out, by its source or here for the
-// pools, not stopped at; a claim that does not wait for writes passes over
-// what frees only once one lands (Victim::later).
+// Count and take units in the same order (Stage below). Reclaim borrowed
+// chunks before forcing active lanes to spill. Taking a reserved chunk
+// costs future reads, but taking an active state costs a whole prefill.
+// Within a stage, visit sources in registration order, then pools, keeping
+// each source's order. Skip anything outside TakeRights, including deferred
+// frees when a claim cannot wait for writes.
 class MemoryLedger::Order final {
 public:
   struct Head final {
@@ -961,7 +949,7 @@ bool MemoryLedger::grow(uint64_t freeBytes, const GrowthHost &host) {
       const uint64_t room = saturatingSubtract(freeBytes, grownBytes);
       const uint64_t lacking = saturatingSubtract(saturatingAdd(unit, heldFor(spec, std::nullopt)), room);
       // Borrowed chunks must not evict cached prefixes or
-      // trigger writes to pay for its own regrowth.
+      // trigger writes to pay for their own regrowth.
       if (lacking && state.borrowed) break;
       uint64_t funded = 0;
       bool grown = true;

@@ -107,30 +107,13 @@ struct StreamedMemoryResult final {
   uint64_t requiredBytes = 0;
 };
 
-// Plans the stores of the parts that stream and a spill-capable target's
-// floors from one budget (docs/server.md, Memory and context). The floors
-// come first: the fixed bytes and the arenas, a lane's state and the KV
-// runway (minimumRequiredBytes), the stores at their smallest or at the
-// size --expert-memory or --ple-memory sets, and the spill floors
-// at the context spilling serves. Then the routed experts load whole where
-// that leaves KV its allowance, and otherwise stream through all that the
-// allowance and the PLE table's share leave; the table streams through what
-// the allowance leaves, up to its share, tableShareBytes, however much the
-// budget holds, and loads whole only where it is no larger than its share
-// and the rest holds it beside the allowance. The allowance is the KV of a
-// context in the fewest pages whose whole extents hold it, as one request's
-// capacity rounds them (kvCapacityPagesFor): a spill-capable target's first
-// 64K tokens, or --max-context where that is less; a dense target's
-// --max-context, or else its first 64K tokens too, so that its context never
-// shrinks as the budget grows. Nothing rests on the host: the stores, the
-// floors, what loads whole and the context follow the engine's limit alone.
-// The arenas are those of the parts that stream: where the plan with the
-// arenas of fewer parts streams more, it plans again with those. An
-// explicit size below all of a part replaces it: the part streams through a
-// store of exactly that size, charged among the floors, and the routed
-// experts' store keeps all of it as its floor. A size below the part's
-// smallest store, a hot cache target beyond what the floors leave, and
-// floors beyond the budget are refused.
+// Plan from the hard budget alone (docs/server.md, Memory and context).
+// Reserve fixed work, arenas, a lane, the KV runway, minimum or explicit
+// stores and spill floors. Preserve up to 64K resident tokens, or a dense
+// target's full requested context, rounding to KV extents. The PLE table
+// takes at most its share. Experts load whole if they fit beside it and
+// that context, otherwise the rest funds their store. Replan if streaming
+// changes the arenas. Refuse undersized stores or floors that cannot fit.
 [[nodiscard]] StreamedMemoryResult planStreamedMemory(const StreamedMemoryInputs &inputs);
 
 } // namespace splash::engine

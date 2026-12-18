@@ -364,20 +364,7 @@ std::string_view streamedOnlyIn(const StreamedMemoryPlan &plan, const StreamedMe
   return {};
 }
 
-// Whether the routed experts' store of a model loaded with `loaded` keeps the
-// floor a share of `share` of its slots gives: a store no size sets keeps a
-// share of its slots as its floor (model::ExpertStoreOptions::floorShare),
-// which matters only above its smallest size (`expertMinimumBytes`), where
-// every slot is its floor at any share; a model without one keeps any.
-bool keepsFloor(const model::ModelLoadOptions &loaded, double share, const model::StreamableWeights &streamable) {
-  return loaded.expertFloorBytes || loaded.expertMemoryBytes <= streamable.expertMinimumBytes ||
-         loaded.expertFloorShare == share;
-}
-
-// What streams of the loaded model, and how an automatic part's store was
-// sized; for the routed experts' store, its cap and the floor it starts at
-// and gives memory back down to, the model plan's `floorShare` of its slots:
-// all of them in a store --expert-memory sizes.
+// Report the store that will serve, after the final spill decision.
 void reportStreamedStores(const model::LoadedModel &loaded, const model::StreamableWeights &streamable,
                           const StreamedSetting &experts, const StreamedSetting &table, double floorShare) {
   const auto automatic = [](const StreamedSetting &setting, std::string_view option, std::string_view beside) {
@@ -401,8 +388,6 @@ void reportStreamedStores(const model::LoadedModel &loaded, const model::Streama
   if (const model::ExpertStore *store = loaded.expertStore()) {
     const model::ExpertStoreStats stats = store->stats();
     const bool sized = experts.mode == StreamedSetting::Mode::Size;
-    // A store --expert-memory sizes is that size in whole slots and chunks,
-    // all of it its floor.
     const bool borrowing = floorShare == 1.0 && stats.floorBytes < stats.capBytes;
     std::string size;
     if (borrowing)
@@ -861,8 +846,6 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         config.diskVolume(root ? config.cacheRoot : std::filesystem::temp_directory_path(ignored)), heldBytes);
   }
   bool kvFileOpen = true;
-  // Only reserved chunks above the floor count as held back. Borrowed
-  // chunks occupy memory the plan already budgets for KV spill or vision.
   uint64_t hostHeldBackBytes = 0;
   // The pages of a prefill group's rows (model::kPrefillGroupChunks chunks).
   constexpr uint32_t groupPages =
@@ -954,19 +937,17 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
           std::string("model allocated-size plan is invalid: ") + error.what());
     }
   };
-  // The stores' reservations, excluding the expert store's optional loan.
   const auto storesOf = [&](const StreamedMemoryPlan &plan) {
     return model::ModelLoadOptions{.streamedTableBytes = plan.tableBytes,
                                    .tableFileCache = config.pleFileCache,
                                    .expertMemoryBytes = plan.expertBytes,
+                                   .expertBorrowBytes = plan.expertBorrowBytes,
                                    .expertFloorBytes = plan.expertFloorBytes,
                                    .expertFloorShare = plan.expertFloorShare,
                                    .readers = readers,
                                    .weights = config.weights};
   };
   model::ModelLoadOptions loadOptions;
-  uint64_t expertBorrowBytes = 0;
-  // The room the stores' plan leaves cached states beside the K/V.
   uint64_t cachedStatesBytes = 0;
   try {
     // A table set off is among the images that load: its streaming is never
@@ -1000,7 +981,6 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     if (!planned.plan)
       throw planRefusal(planned, config.maximumMemoryBytes, hardBudgetBytes, streamable, config.model, lanes);
     loadOptions = storesOf(*planned.plan);
-    expertBorrowBytes = planned.plan->expertBorrowBytes;
     cachedStatesBytes = planned.plan->cachedStatesBytes;
     // Fail before loading the model when the machine has no headroom at
     // all; the guard installed above keeps checking as residency grows.
@@ -1039,14 +1019,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       // that serves to its plan.
       loaded = {};
       backend->restartPeaks();
-      // Size the elastic chunks without charging the same memory twice.
-      // loadOptions keeps the store's reservation for every replan.
-      auto options = loadOptions;
-      if (expertBorrowBytes) {
-        options.expertFloorBytes = options.expertMemoryBytes;
-        options.expertMemoryBytes += expertBorrowBytes;
-      }
-      loaded = model::loadModel(*backend, config.modelRoot, config.model, options);
+      loaded = model::loadModel(*backend, config.modelRoot, config.model, loadOptions);
       requireLoadedModel(loaded);
       const std::chrono::duration<double> loading = AwakeClock::now() - started;
       logLine("Weights loaded ", again ? "again " : "", "in ", std::fixed, std::setprecision(2), loading.count(),
@@ -1145,17 +1118,13 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // The plan with the staging the tier keeps.
   const auto planMemory = [&](uint64_t aneFfnBytes) { return planWith(stateStagingBytes, aneFfnBytes); };
 
-  // The model's side of the split (startAneFfn).
   AneFfnModel splitModel;
-  // The weights count the store's floor, so hold back the rest of its
-  // reservation but never the loan a second time. The PLE row cache
-  // takes all of its host memory now, before the checks of the host that the
-  // start and the expert store's growth make, which see it whole from here
-  // on rather than as rows fill it; and the split's side is that model's.
+  // Charge only reserved chunks. Commit all PLE rows before the host
+  // checks at startup and during expert growth.
   const auto ready = [&] {
     if (const model::ExpertStore *store = loaded.expertStore()) {
       const model::ExpertStoreStats stats = store->stats();
-      hostHeldBackBytes = expertBorrowBytes ? 0 : stats.capBytes - stats.liveBytes;
+      hostHeldBackBytes = loadOptions.expertBorrowBytes ? 0 : stats.capBytes - stats.liveBytes;
     }
     if (model::SparseRowStore *table = loaded.streamedTable())
       table->commit();
@@ -1260,16 +1229,12 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         activeLimitBytes = std::min(activeLimitBytes, disk.budget->activeLimitBytes());
       memoryPlan = requirePlan();
     }
-    // Whether the run spills is settled now, after the stores were sized: an
-    // automatic expert store laid out beside a spill the plan no longer
-    // makes (the tier turned off or its KV file did not open) loads again
-    // with the floor the plan's spill gives (expertFloorShare) where that
-    // floor changes (keepsFloor) or where it had elastic chunks planned
-    // for a spilling run. Report only the store that will serve.
+    // The tier can still fail to open. Remove its loan even if the
+    // store's minimum would give the same floor at either share.
     const double servedShare = expertFloorShare(memoryPlan.breakdown().kvSpill.enabled);
-    if ((expertBorrowBytes && !memoryPlan.breakdown().kvSpill.enabled) ||
-        !keepsFloor(loadOptions, servedShare, streamable)) {
-      expertBorrowBytes = 0;
+    if (!loadOptions.expertFloorBytes && loadOptions.expertFloorShare != servedShare &&
+        (loadOptions.expertBorrowBytes || loadOptions.expertMemoryBytes > streamable.expertMinimumBytes)) {
+      loadOptions.expertBorrowBytes = 0;
       loadOptions.expertFloorShare = servedShare;
       load(true);
       ready();
