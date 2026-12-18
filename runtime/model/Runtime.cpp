@@ -1225,8 +1225,11 @@ struct Runtime::Impl {
   // counts the rows it shares as reuses, each once.
   StateAdmission activate(const ModelRequest &request, uint32_t stateLane,
                           std::vector<ImageState> &images) {
+    const uint64_t prefillBytes = targetModel->deferredPrefillBytes();
     if (request.images.empty())
-      return laneAdmission(stateLane, states.tryActivateLane(stateLane, request.id));
+      return laneAdmission(stateLane, states.tryActivateLane(stateLane, request.id, prefillBytes, [&] {
+        if (prefillBytes) targetModel->restorePrefill();
+      }));
     // The engine rejects image requests at submission when there is no vision.
     if (!model.descriptor.hasVision())
       throw std::logic_error("image request reached a model without vision");
@@ -1273,6 +1276,7 @@ struct Runtime::Impl {
     std::shared_ptr<ops::ImageEncoder> encoder;
     const uint8_t *pixels = request.imagePixels.data();
     const auto allocate = [&] {
+      if (prefillBytes) targetModel->restorePrefill();
       if (weightBytes) model.images->restoreDeferred();
       if (encoderBytes) {
         encoder = ops::ImageEncoder::make(backend, model.vision.tensors, encodePatches);
@@ -1291,8 +1295,8 @@ struct Runtime::Impl {
         pixels += span.carriedPixelBytes(model.descriptor.vision.patchSize);
       }
     };
-    StateAdmission admission = laneAdmission(
-        stateLane, states.tryActivateLane(stateLane, request.id, weightBytes + encoderBytes + bytes, allocate));
+    const uint64_t extra = prefillBytes + weightBytes + encoderBytes + bytes;
+    StateAdmission admission = laneAdmission(stateLane, states.tryActivateLane(stateLane, request.id, extra, allocate));
     if (!admission.granted()) {
       admission.held = std::make_shared<const Matched>(
           Matched{std::move(shared), encodePatches && !encoderBytes ? vision : nullptr});
@@ -3942,8 +3946,15 @@ Runtime::~Runtime() = default;
 
 void Runtime::checkHealth() { impl_->backend.checkHealth(); }
 
-void Runtime::releaseIdleVision(double nowMilliseconds) {
+void Runtime::releaseIdleMemory(double nowMilliseconds) {
   auto &s = *impl_;
+  // A partial prompt keeps its streams across passes. Decode, saved
+  // replies and prefix states use other buffers. A suspended request
+  // replays only after activate() has restored the prefill allocation.
+  const auto prefilling = [](const auto &pair) { return pair.second.resident && !pair.second.promptComplete; };
+  if ((s.geometry.streamedExperts || s.geometry.spilledKv) && !s.backend.commandInFlight() &&
+      std::ranges::none_of(s.requests, prefilling))
+    s.targetModel->deferPrefill();
   const auto &images = s.model.images;
   if (!images || !images->canDefer() || s.model.vision.files.empty()) return;
   // A pending start can pin the encoder across a resource retry. An

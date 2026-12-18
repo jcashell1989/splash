@@ -120,6 +120,11 @@ public:
                                                            uint32_t prefillChunks, bool looped);
   // What the constructor allocated. The arena holds the layer scratch.
   [[nodiscard]] QwenTargetScratchBytes allocatedBytes() const noexcept;
+  void deferPrefill();
+  [[nodiscard]] uint64_t deferredPrefillBytes() const noexcept {
+    return prefill_.allocatedBytes() ? 0 : prefill_.sizeBytes();
+  }
+  void restorePrefill();
 
   // Chunk `index`'s scratch of a prefill command. Without the arena's
   // layer scratch, bind just the fixed tensors, as for input and commit.

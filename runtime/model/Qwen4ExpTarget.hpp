@@ -29,6 +29,9 @@ public:
                  const ops::ExecutionPlans &operators, uint32_t prefillChunks);
 
   [[nodiscard]] QwenTargetScratchBytes allocatedScratchBytes() const noexcept override;
+  void deferPrefill() override { steps_.deferPrefill(); }
+  [[nodiscard]] uint64_t deferredPrefillBytes() const noexcept override { return steps_.deferredPrefillBytes(); }
+  void restorePrefill() override { steps_.restorePrefill(); }
   [[nodiscard]] std::vector<metal::MetalBuffer> addPrefill(metal::CommandGraph &graph,
                                                            std::span<const QwenTargetPrefillChunk> chunks,
                                                            const kv::PageStorage &kv, SpilledKvReads &spilled,

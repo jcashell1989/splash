@@ -186,7 +186,7 @@ public:
     [[nodiscard]] bool controlPass(MemoryPressure pressure) {
         sampleThermalState();
         resources_->cache().keepDiskLimit();
-        model_->releaseIdleVision(nativeLoop_->monotonicMilliseconds());
+        model_->releaseIdleMemory(nativeLoop_->monotonicMilliseconds());
         return memoryControl_.run(pressure);
     }
 private:

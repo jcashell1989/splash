@@ -2587,10 +2587,10 @@ void testStreamedRuntimeBoundary(RuntimeResourcesConfig moe) {
   require(tower && !images->released(), "the streamed model kept the vision tower");
   for (double start : {0.0, 50'000.0}) {
     images->restoreDeferred();
-    runtime->releaseIdleVision(start);
-    runtime->releaseIdleVision(start + 9'999);
+    runtime->releaseIdleMemory(start);
+    runtime->releaseIdleMemory(start + 9'999);
     require(!images->deferredBytes(), "vision weights were released during the keep-alive");
-    runtime->releaseIdleVision(start + 10'000);
+    runtime->releaseIdleMemory(start + 10'000);
     require(images->deferredBytes() == tower && !images->released(), "idle vision weights stayed resident");
   }
   // The store starts at its floor: a unit it takes, then gives back.
@@ -2684,7 +2684,16 @@ void testSpilledRuntimeBoundary(const char *metallibPath) {
   std::array<uint64_t, 2> placed{};
   for (size_t index = 0; index < placed.size(); ++index)
     placed[index] = shortfallOf(needs[index].need);
+  const auto prefill = [&] { return runtime->actualRuntimeMemory().sharedPrefillActualAllocatedBytes; };
+  const uint64_t ready = prefill(), allocated = resources->backend().refreshMemoryStats().allocatedBytes;
+  runtime->releaseIdleMemory(0);
+  runtime->releaseIdleMemory(1);
+  const uint64_t released = allocated - resources->backend().refreshMemoryStats().allocatedBytes;
+  require(ready > prefill() && released == ready - prefill(),
+          "an idle streamed model did not return its private prefill memory");
   runtime->beginColdRequest(request, 0);
+  runtime->releaseIdleMemory(2);
+  require(prefill() == ready, "a lane started or waited for prefill without the target scratch");
   for (size_t index = 0; index < placed.size(); ++index) {
     const auto &[need, pool] = needs[index];
     const uint64_t shortfall = shortfallOf(need);
@@ -2719,6 +2728,11 @@ void testSpilledRuntimeBoundary(const char *metallibPath) {
           "a release of the pool or a decode's floor took the staging of a prompt that goes on");
   runtime->end(request.id);
   require(!staging.state().currentBytes, "the staging stayed once every request it was reserved for left");
+  runtime->releaseIdleMemory(3);
+  require(prefill() == ready - released, "a suspended request pinned the private prefill memory");
+  request.id = 912;
+  require(runtime->resume(request).granted() && prefill() == ready,
+          "a suspended prompt resumed without restoring the target scratch");
   runtime->end(912);
 }
 

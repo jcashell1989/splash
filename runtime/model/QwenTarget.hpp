@@ -521,6 +521,11 @@ public:
 
   // The step scratch the target allocated itself (qwenTargetScratchBytes).
   [[nodiscard]] virtual QwenTargetScratchBytes allocatedScratchBytes() const noexcept;
+  // Between requests the target may drop its private prefill allocation.
+  // Restore it inside the next lane's admission, with all of its bytes.
+  virtual void deferPrefill() {}
+  [[nodiscard]] virtual uint64_t deferredPrefillBytes() const noexcept { return 0; }
+  virtual void restorePrefill() {}
 
   [[nodiscard]] const ops::Projection &
   vocabularyProjection() const noexcept;

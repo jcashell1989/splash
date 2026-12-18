@@ -2347,10 +2347,26 @@ void qsaScratchCoversWindow(MetalBackend &backend) {
   // groups of 48 (model::decodeStorageRows).
   model::QwenTargetGeometry five(model::Qwen4ExpLayout{}, captured);
   five.lanes = 5;
-  const model::Qwen4Steps fiveSteps(weights, five, backend, 1);
+  model::Qwen4Steps fiveSteps(weights, five, backend, 1);
   const model::Qwen4Scratch fiveScratch = fiveSteps.verifyScratch(96);
   check(fiveScratch.streams.sizeBytes() >= uint64_t{96} * five.streamWidth() * sizeof(float),
         "a five-lane step's Flash-Next scratch holds the 96 rows its plans store");
+  const auto before = fiveSteps.allocatedBytes();
+  const auto prefill = fiveSteps.prefillScratch(0);
+  for (const auto &buffer : {prefill.zeros, prefill.normCounters})
+    std::memset(buffer.contents(), 0xff, buffer.sizeBytes());
+  fiveSteps.deferPrefill();
+  check(fiveSteps.deferredPrefillBytes() == before.prefill && !fiveSteps.allocatedBytes().prefill &&
+            fiveSteps.allocatedBytes().decode == before.decode && fiveScratch.streams.contents(),
+        "releasing prefill memory leaves a verify step's buffers intact");
+  fiveSteps.restorePrefill();
+  check(!fiveSteps.deferredPrefillBytes() && fiveSteps.allocatedBytes().prefill == before.prefill,
+        "restoring a target's prefill allocation accounts for every byte");
+  const auto restored = fiveSteps.prefillScratch(0);
+  for (const auto &buffer : {restored.zeros, restored.normCounters}) {
+    const auto bytes = std::span(static_cast<const uint8_t *>(buffer.contents()), buffer.sizeBytes());
+    check(std::ranges::all_of(bytes, [](uint8_t byte) { return !byte; }), "a restored prefill starts with fresh zeros");
+  }
 }
 
 // A verify step whose rows complete a block and whose lane accepts fewer of

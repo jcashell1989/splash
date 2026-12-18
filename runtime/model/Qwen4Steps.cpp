@@ -243,6 +243,12 @@ uint64_t pleRowBytes(const Qwen4ExpWeights &weights) {
 
 } // namespace
 
+// Every new backing needs the zero residual and fresh norm counters.
+static void initialize(const Qwen4Scratch &scratch) {
+  for (const metal::MetalBuffer &zeros : {scratch.zeros, scratch.normCounters})
+    std::memset(zeros.contents(), 0, zeros.sizeBytes());
+}
+
 Qwen4Steps::Qwen4Steps(const Qwen4ExpWeights &weights, const QwenTargetGeometry &geometry,
                        metal::MetalBackend &backend, uint32_t prefillChunks)
     : weights_(weights), geometry_(geometry), backend_(backend), prefillChunks_(prefillChunks),
@@ -262,10 +268,18 @@ Qwen4Steps::Qwen4Steps(const Qwen4ExpWeights &weights, const QwenTargetGeometry 
   for (const Tensor &tensor : bytes.decode)
     decodeTensors_.push_back({tensor.field, tensor.rowBytes, tensor.fixedBytes, tensor.carried, tensor.offset,
                               tensor.phase != Phase::Fixed});
-  // The rows the MoE adds a block's output to, and the mix norms' counters.
-  for (const Qwen4Scratch &scratch : {prefillScratch(0), verifyScratch(decodeStorageRows(geometry_.lanes))})
-    for (const metal::MetalBuffer &zeros : {scratch.zeros, scratch.normCounters})
-      std::memset(zeros.contents(), 0, zeros.sizeBytes());
+  initialize(prefillScratch(0));
+  initialize(verifyScratch(decodeStorageRows(geometry_.lanes)));
+}
+
+void Qwen4Steps::deferPrefill() {
+  if (prefill_.allocatedBytes()) backend_.releaseMemory(prefill_);
+}
+
+void Qwen4Steps::restorePrefill() {
+  if (!deferredPrefillBytes()) return;
+  backend_.restoreMemory(prefill_);
+  initialize(prefillScratch(0));
 }
 
 QwenTargetScratchBytes Qwen4Steps::scratchBytes(const QwenTargetGeometry &geometry, uint64_t tableRowBytes,
@@ -275,7 +289,7 @@ QwenTargetScratchBytes Qwen4Steps::scratchBytes(const QwenTargetGeometry &geomet
 }
 
 QwenTargetScratchBytes Qwen4Steps::allocatedBytes() const noexcept {
-  return {prefill_.sizeBytes(), decode_.sizeBytes()};
+  return {prefill_.allocatedBytes(), decode_.allocatedBytes()};
 }
 
 Qwen4Scratch Qwen4Steps::prefillScratch(uint32_t index, const metal::MetalBuffer &layer) const {
