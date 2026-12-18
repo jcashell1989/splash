@@ -737,9 +737,9 @@ void testSyntheticModel(MetalBackend &backend,
                     model.vision.files.size() == 1 &&
                     declaredBytes(model.vision.files) == expected.visionBytes,
                 "vision role records are incomplete");
-        require(streamableWeights(root, descriptor, {}).loadedBytes ==
-                    expected.targetBytes + expected.draftBytes +
-                        expected.visionBytes,
+        const auto sized = streamableWeights(root, descriptor, {});
+        require(sized.visionBytes == expected.visionBytes &&
+                    sized.loadedBytes == expected.targetBytes + expected.draftBytes + expected.visionBytes,
                 "the weight budget does not count every image");
         require(loadedTarget.actualAllocatedBytes +
                     model.draft.actualAllocatedBytes +

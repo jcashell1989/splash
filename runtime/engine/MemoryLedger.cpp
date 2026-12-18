@@ -383,8 +383,8 @@ struct MemoryLedger::Run final {
 // frees now (the cache's units that need no write, by its walk); the units of
 // pools that cost only their rebuild; the cache's units that need a write
 // (Victim::write), a state the idle staging buffer writes, which frees at
-// once, and what frees once a write lands; borrowed chunks of the spill
-// floor before any active lane spills; the command between its passes,
+// once, and what frees once a write lands; borrowed chunks before any
+// active lane spills; the command between its passes,
 // the pages whose copies landed of the Spill lanes the claim releases, which
 // cost those lanes their blocks' reads, and the claimant's own conversion to
 // Spill; the other pools' units (the expert store's chunks, top first) down
@@ -960,7 +960,7 @@ bool MemoryLedger::grow(uint64_t freeBytes, const GrowthHost &host) {
       if (!host.admits(unit, unit)) break;
       const uint64_t room = saturatingSubtract(freeBytes, grownBytes);
       const uint64_t lacking = saturatingSubtract(saturatingAdd(unit, heldFor(spec, std::nullopt)), room);
-      // A loan from the spill floor must not evict cached prefixes or
+      // Borrowed chunks must not evict cached prefixes or
       // trigger writes to pay for its own regrowth.
       if (lacking && state.borrowed) break;
       uint64_t funded = 0;

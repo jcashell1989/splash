@@ -1902,7 +1902,7 @@ void testAStoreKeepsTheFloorOfTheRunsSpill(const char *metallibPath) {
   const StreamedStart least = startStreamed(config), smallest = startClosed(config);
   require(least.tier && least.experts && least.experts->floorBytes == weights.expertMinimumBytes &&
               least.experts->liveBytes == least.experts->floorBytes && least.experts->capBytes > least.experts->floorBytes &&
-              least.loads == 1 && least.log.find("borrowed from unused KV spill memory") != std::string::npos,
+              least.loads == 1 && least.log.find("borrowed from unused KV spill") != std::string::npos,
           "the smallest reserved store did not leave its loan for growth after warmup");
   require(!smallest.tier && smallest.experts && smallest.experts->capBytes == weights.expertMinimumBytes &&
               smallest.experts->floorBytes == smallest.experts->capBytes && smallest.loads == 2 &&

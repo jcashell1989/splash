@@ -19,6 +19,8 @@ struct StreamableWeights final {
   // target's without its routed experts or table, the draft's and the
   // vision tower's.
   uint64_t loadedBytes = 0;
+  // The part of loadedBytes the server can defer until the first image.
+  uint64_t visionBytes = 0;
   // A MoE target's routed experts: what the model takes more where they
   // load with their layers, their planes in the images and their slot table
   // (residentExpertSlots), and the smallest store that streams them

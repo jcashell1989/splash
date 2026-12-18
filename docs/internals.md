@@ -2537,7 +2537,7 @@ take is skipped, not a stop:
 4. Cached units that need a write: the state the idle staging buffer writes,
    whose RAM frees at once, for any claim; what frees only once its write
    lands, for a claim that can wait.
-5. Expert chunks borrowed from the spill floor, then the command
+5. Expert chunks borrowed from spill or vision memory, then the command
    between its passes, then the Spill lanes' pages whose
    copies landed, released to the index form, each costing its lane the
    reads of the blocks it releases, the lowest-ranked lane first, and for a
@@ -2691,8 +2691,8 @@ target's up to 64K. A larger budget therefore never serves a shorter context
 store's floor covers its reservation where the run can spill, otherwise
 0.85 of the reserved slots. An explicit `--expert-memory` size sets both
 floor and cap. An automatic store can borrow the spill floor less the table
-and Index runway bytes (`KvSpillPlan::heldBytes`). These extra chunks
-grow only into free space after lane demand. Claims that can take rebuilt
+and Index runway bytes (`KvSpillPlan::heldBytes`), plus the deferred vision
+image. These extra chunks grow only into free space after lane demand. Claims that can take rebuilt
 pools can reclaim them before forcing active KV to spill. If the SSD tier
 fails to open, the engine removes the loan and recomputes the floor before
 serving. No claim takes the store below its floor.
@@ -3106,7 +3106,7 @@ rows, against 4.0K at twice the limit.
 
 The store starts at its floor. Before Ready the ledger grows it into
 the room the host leaves (`MemoryGovernor::growToTargets`). A run that
-can spill may use extra chunks while the spill floor is idle
+can spill may use extra chunks while spill or vision memory is idle
 ([above](#memory-rules)). These chunks never displace cached prefixes or
 cause writes to fund growth.
 

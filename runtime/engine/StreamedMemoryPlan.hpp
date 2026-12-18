@@ -24,6 +24,8 @@ struct StreamedMemoryInputs final {
   // lanes' state and KV: the weights that load, the reserves, the state
   // staging and the Neural Engine split.
   uint64_t fixedBytes = 0;
+  // Included in fixedBytes and reclaimable after warmup until first use.
+  uint64_t visionBytes = 0;
   // The arenas of the model's geometry (model::plannedRuntimeMemory), which
   // its files give before it loads (model::plannedTargetGeometry), by what
   // streams, [experts][table]: a target whose routed experts stream runs its
@@ -77,8 +79,8 @@ struct StreamedMemoryInputs final {
 // allows (MemoryGovernor::growToTargets).
 struct StreamedMemoryPlan final {
   uint64_t expertBytes = 0;
-  // Extra slots an automatic store can borrow from the spill floor while
-  // its readers and KV pages are idle. Only expertBytes is reserved.
+  // Extra slots an automatic store can borrow while vision and spill
+  // buffers are idle. Only expertBytes is reserved.
   uint64_t expertBorrowBytes = 0;
   uint64_t expertFloorBytes = 0;
   double expertFloorShare = model::kExpertFloorShare;

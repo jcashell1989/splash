@@ -924,7 +924,7 @@ struct Runtime::Impl {
     if (states.stagingState().currentBytes)
       pools.push_back(&stateStagingPool);
     // When KV spills, every chunk above the reserved store borrows
-    // its memory from the spill floor.
+    // from the spill floor or the deferred vision image.
     if (ExpertStore *store = model.expertStore())
       pools.push_back(&expertPool.emplace(*store, blockCache != nullptr));
     if (blockCache) {

@@ -407,7 +407,7 @@ void reportStreamedStores(const model::LoadedModel &loaded, const model::Streama
     std::string size;
     if (borrowing)
       size = ", including up to " + std::to_string((stats.capBytes - stats.floorBytes) / kMiB) +
-             " MiB borrowed from unused KV spill memory";
+             " MiB borrowed from unused KV spill" + (streamable.visionBytes ? " and vision memory" : " memory");
     else if (sized)
       size = ", the " + std::to_string(experts.bytes / kMiB) + " MiB --expert-memory sets" +
              (stats.capBytes / kMiB != experts.bytes / kMiB ? " in whole slots and chunks" : "");
@@ -862,7 +862,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   }
   bool kvFileOpen = true;
   // Only reserved chunks above the floor count as held back. Borrowed
-  // chunks occupy memory the plan already budgets for KV spill.
+  // chunks occupy memory the plan already budgets for KV spill or vision.
   uint64_t hostHeldBackBytes = 0;
   // The pages of a prefill group's rows (model::kPrefillGroupChunks chunks).
   constexpr uint32_t groupPages =
@@ -876,6 +876,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         {.hardBudgetBytes = hardBudgetBytes,
          .fixedBytes = streamable.loadedBytes + model::kPipelineReserveBytes + model::kRuntimeOverheadReserveBytes +
                        stagingBytes + aneFfnBytes,
+         .visionBytes = streamable.visionBytes,
          .arenaBytes = arenaBytes,
          .spillArenaBytes = spillArenaBytes,
          .laneStateBytes = stateLayout.laneBytes(),
@@ -1038,7 +1039,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       // that serves to its plan.
       loaded = {};
       backend->restartPeaks();
-      // Size the elastic chunks without charging the spill floor twice.
+      // Size the elastic chunks without charging the same memory twice.
       // loadOptions keeps the store's reservation for every replan.
       auto options = loadOptions;
       if (expertBorrowBytes) {
@@ -1264,7 +1265,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     // makes (the tier turned off or its KV file did not open) loads again
     // with the floor the plan's spill gives (expertFloorShare) where that
     // floor changes (keepsFloor) or where it had elastic chunks planned
-    // against the spill floor. Report only the store that will serve.
+    // for a spilling run. Report only the store that will serve.
     const double servedShare = expertFloorShare(memoryPlan.breakdown().kvSpill.enabled);
     if ((expertBorrowBytes && !memoryPlan.breakdown().kvSpill.enabled) ||
         !keepsFloor(loadOptions, servedShare, streamable)) {

@@ -346,12 +346,13 @@ StreamedMemoryResult planParts(const StreamedMemoryInputs &in, const Part &exper
       growHotTarget(static_cast<uint64_t>(left - needed));
     }
   }
-  // The spill floor holds the tables and Index runway from startup.
-  // Only the rest can back extra, reclaimable slots. A fixed-size
-  // store and a replan of an already loaded store take no loan.
-  if (spill.enabled && experts.automatic && plan.expertBytes)
-    plan.expertBorrowBytes =
-        std::min(experts.all - plan.expertBytes, saturatingSubtract(spill.floorBytes, spill.heldBytes()));
+  // The spill tables and Index runway stay resident. The rest of
+  // the spill floor and the tower deferred after warmup can back
+  // reclaimable slots. Fixed and already loaded stores take no loan.
+  if (spill.enabled && experts.automatic && plan.expertBytes) {
+    const uint64_t idle = saturatingSubtract(spill.floorBytes, spill.heldBytes());
+    plan.expertBorrowBytes = std::min(experts.all - plan.expertBytes, saturatingAdd(idle, in.visionBytes));
+  }
   return {plan, {}};
 }
 

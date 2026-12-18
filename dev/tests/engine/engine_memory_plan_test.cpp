@@ -1521,7 +1521,16 @@ void testPlanSetsTheStoresFloor() {
   const uint64_t freeSpill = spilling.spill.floorBytes - spilling.spill.heldBytes();
   require(freeSpill && spilling.expertBorrowBytes == std::min(freeSpill, inputs.experts.allBytes - spilling.expertBytes),
           "an automatic store did not borrow just the on-demand part of the spill floor");
-  StreamedMemoryInputs unwritable = inputs;
+  // Identify part of the fixed reservation as vision. The context and
+  // both stores' reservations are unchanged, only the loan can increase.
+  StreamedMemoryInputs vision = inputs;
+  vision.visionBytes = kGiB;
+  const StreamedMemoryPlan deferred = requirePlan(vision);
+  require(deferred.expertBytes == spilling.expertBytes && deferred.tableBytes == spilling.tableBytes &&
+              deferred.spill.floorBytes == spilling.spill.floorBytes &&
+              deferred.expertBorrowBytes == std::min(freeSpill + kGiB, inputs.experts.allBytes - spilling.expertBytes),
+          "a deferred vision image was charged twice or changed the reservation");
+  StreamedMemoryInputs unwritable = vision;
   unwritable.tierWritable = false;
   const StreamedMemoryPlan limit = requirePlan(unwritable);
   require(!limit.expertBorrowBytes, "a store borrowed from a disabled spill tier");

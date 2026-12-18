@@ -424,10 +424,10 @@ store starts at its floor. Before Ready and between commands the memory
 ledger lets it grow as the host allows ([streamed experts](#streamed-experts)).
 Reserved chunks missing at startup count in
 `memory_plan.budget.host_held_back_bytes`. Where KV can spill, the store can
-also borrow room for extra chunks from the spill floor. This leaves the
-context, resident KV capacity and spill limits unchanged. The automatic SSD
-cache gives its state staging up where that
-alone would stream a part, unless the target's KV spills to it. A size of
+also borrow room for extra chunks from idle spill and vision memory.
+This leaves the context, resident KV capacity and spill limits unchanged.
+The automatic SSD cache gives up its state staging where that alone
+would stream a part, unless the target's KV spills to it. A size of
 `--expert-memory` or `--ple-memory` sets its store exactly, charged among the
 floors, and the plan holds the context and KV beside it; an expert store of
 that size is all its floor. `--sparse-kv-memory` sets its own part. Under auto
@@ -703,9 +703,9 @@ SSD, and a store holds as many of them as fit (`ExpertStore`,
 bytes. The plan counts the store's reservation in
 `target_weights_bytes` and `host_held_back_bytes`. Under auto the store
 starts at its floor. When KV can spill to the SSD cache, the floor holds the
-whole reservation. Extra chunks can borrow unused spill memory up to the
-planned spill floor less its tables and Index runway. Otherwise the floor
-holds 85% of the reserved slots. The store returns chunks down to its floor
+whole reservation. Extra chunks can borrow the spill floor less its
+tables and Index runway, plus the vision tower's reservation. Otherwise
+the floor holds 85% of the reserved slots. The store returns chunks down to its floor
 as needed ([memory and context](#memory-and-context)). With `--expert-memory SIZE`
 the store is exactly SIZE bytes, its slots, staging and tables, rounded to
 whole slots and chunks, which startup says where they differ: its cap and
@@ -716,6 +716,11 @@ layer's experts of each format mix and every expert of a layer whose mix no
 other layer shares; the engine refuses a SIZE below that, and `--expert-memory
 off` loads every expert, as a SIZE that holds them all does.
 
+- With streamed experts, the server validates the vision tower at startup
+  and releases its weights after warmup. The first image that needs
+  encoding reloads those weights as part of request admission. The store
+  can return chunks to make room. Subsequent images use the resident
+  tower. Image and PDF support stay enabled.
 - Each MoE layer of a command loads the experts its rows route that are not
   resident: after the layer's routing, a host step of the command claims
   slots for them, recycled by adaptive replacement (ARC: the experts decode
