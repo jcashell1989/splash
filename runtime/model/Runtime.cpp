@@ -1,4 +1,6 @@
 #include "model/Runtime.hpp"
+
+#include "model/SamiraHooks.hpp"
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
 #include "metal/abi/GDN.h"
 #include "model/RuntimeInstrumentation.hpp"
@@ -400,6 +402,8 @@ struct Runtime::Impl {
       uint32_t startSelected = 0;
     };
     std::optional<Thinking> thinking;
+    PersonaPhaseState personaPhase;
+    InteroceptionState interoception;
     // A constrained request's final prompt row, held from its prompt's end
     // until its first token is selected under its first mask, suspensions
     // included. Composite cache state never stores it; every cache hit
@@ -607,6 +611,9 @@ struct Runtime::Impl {
   }
   ops::Sampling sampling;
   std::unique_ptr<QwenTarget> targetModel;
+  std::unique_ptr<PersonaSteeringHook> personaHook;
+  std::unique_ptr<InteroceptionHook> interoceptionHook;
+  metal::MetalBuffer interoceptionStreams;
   // The vocabulary head the draft runs where the target's has a LoRA update:
   // the target's without it, as the draft runs without the adapter (its
   // layers have no modules an adapter names). Unused without an update,
@@ -847,6 +854,19 @@ struct Runtime::Impl {
                    geometry.target.narrowDraftVocabulary),
         aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
         limits(splash::model::commandLimits(geometry, aneFfn ? aneFfn->minimumRows() : 0)) {
+    if (geometry.target.streamWidth() > 0) {
+      personaHook = PersonaSteeringHook::fromEnv(backend, geometry.target.streamWidth());
+      interoceptionHook = InteroceptionHook::fromEnv(geometry.target.streamWidth());
+      if (interoceptionHook) {
+        const uint64_t maxRows = uint64_t{geometry.target.stepRows()};
+        interoceptionStreams = backend.allocateBuffer(
+            maxRows * geometry.target.streamWidth() * sizeof(float), metal::BufferStorage::Shared,
+            "samira_interoception_streams");
+      }
+      if (personaHook || interoceptionHook) {
+        targetModel->setSamiraHooks(personaHook.get(), interoceptionHook.get());
+      }
+    }
     if (states.layout() != model.stateLayout(states.layout().target.format, states.layout().target.cachedCodes) ||
         kvPages.layout() != model.targetKvLayout(kvPages.layout().format) || !blockCache != !historyStream) {
       throw std::invalid_argument(
@@ -1763,6 +1783,9 @@ struct Runtime::Impl {
       throw std::logic_error("no selected token to commit");
     if (samplingPenalties(entry).active())
       ops::Sampling::countPenaltyTokens(penaltyWords(entry.stateLane), tokens);
+    if (personaHook) {
+      for (const uint32_t token : tokens) entry.personaPhase.observeToken(token);
+    }
     for (const uint32_t token : tokens) {
       if (!entry.thinking)
         break;
@@ -3240,6 +3263,18 @@ struct Runtime::Impl {
     decode.capturedTargetHidden = decodeArena->all(DecodeTensor::CapturedTargetHidden);
     decode.finalHidden = decodeArena->all(DecodeTensor::FinalHidden);
     decode.logits = decodeArena->all(DecodeTensor::Logits);
+    if (personaHook) {
+      const float scale = personaHook->liveScale();
+      for (uint32_t lane = 0; lane < lanes; ++lane) {
+        decode.personaLaneGains[lane] = entries[lane]->replayingGeneration
+                                            ? 0.0f
+                                            : personaHook->gainFor(entries[lane]->personaPhase, scale);
+      }
+      decode.personaSteerActive = true;
+    }
+    if (interoceptionHook && interoceptionStreams) {
+      decode.interoceptionStreams = interoceptionStreams;
+    }
     std::array<QwenTargetPrefillSequence, kLaneCount> sequences{};
     for (uint32_t lane = 0; lane < kLaneCount; ++lane) {
       Request &entry = laneEntry(entries, lane);
@@ -3643,6 +3678,22 @@ struct Runtime::Impl {
                               nextLength, items[lane].logicalPosition,
                               nextLength, false, capturesInDecode()));
       entry.generatedTokens += laneResult.retained;
+      if (interoceptionHook && interoceptionStreams && !entry.replayingGeneration && entry.interoception.inThink) {
+        const float *base = static_cast<const float *>(interoceptionStreams.contents());
+        const uint32_t width = geometry.target.streamWidth();
+        uint32_t mask = laneResult.retainedRows;
+        uint32_t idx = 0;
+        while (mask && idx < laneResult.retained) {
+          const uint32_t bit = static_cast<uint32_t>(std::countr_zero(mask));
+          mask &= mask - 1;
+          const uint32_t rowIdx = laneResult.rows.first + bit;
+          if (rowIdx < geometry.target.stepRows()) {
+            interoceptionHook->observeToken(entry.interoception,
+                                            base + size_t{rowIdx} * width, targetTokens[idx]);
+          }
+          ++idx;
+        }
+      }
       commitSelected(entry, {targetTokens, laneResult.retained});
       // The mask row after the path of its deepest retained row.
       keepGrammarChain(entry, static_cast<uint32_t>(std::bit_width(laneResult.retainedRows)),
@@ -4087,6 +4138,20 @@ StateAdmission Runtime::beginAt(const ModelRequest &request, uint32_t stateLane)
     const std::vector<uint32_t> &start = request.thinkingBudget->start;
     entry.thinking = Impl::Request::Thinking{
         *request.thinkingBudget, 0, start.empty() || request.prompt.back() == start.back()};
+  }
+  {
+    const size_t tail = std::min<size_t>(request.prompt.size(), 16);
+    for (size_t i = 0; i < tail; ++i) {
+      const uint32_t tok = request.prompt[request.prompt.size() - 1 - i];
+      if (tok == kSamiraThinkEndTokenId) {
+        entry.personaPhase.inThink = false;
+        entry.interoception.inThink = false;
+        break;
+      }
+      if (tok == kSamiraThinkStartTokenId) {
+        break;
+      }
+    }
   }
   entry.scoreTokens.assign(request.scoreTokens.begin(),
                            request.scoreTokens.end());
@@ -4877,6 +4942,15 @@ Runtime::provideMask(uint64_t requestId, std::span<const uint32_t> words, std::s
   entry.maskWords.assign(words.begin(), words.end());
   entry.forcedTokens.assign(forced.begin(), forced.end());
   return std::nullopt;
+}
+
+std::string Runtime::takeInteroceptionJson(uint64_t requestId) {
+  if (!impl_->interoceptionHook) return {};
+  auto found = impl_->requests.find(requestId);
+  if (found == impl_->requests.end()) return {};
+  std::string json = impl_->interoceptionHook->finalizeJson(found->second.interoception);
+  found->second.interoception.reset();
+  return json;
 }
 
 void Runtime::end(uint64_t requestId) {

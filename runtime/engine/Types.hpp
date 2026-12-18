@@ -274,7 +274,8 @@ public:
                          uint32_t promptTokens, uint32_t completionTokens,
                          uint32_t deduplicatedTokens,
                          std::span<const float> optionLogits,
-                         const SpeculativeCounts &speculation) = 0;
+                         const SpeculativeCounts &speculation,
+                         std::string_view interoceptionJson = {}) = 0;
   // retryAfterSeconds: for a retryable outcome, when a retry may succeed;
   // 0 for at once. capacity: for a request that cannot fit even alone, what
   // it lacked and what fits.

@@ -14,6 +14,7 @@
 #include "ops/RowCopy.hpp"
 
 #include <cstdint>
+#include <span>
 #include <string>
 
 namespace splash::ops {
@@ -109,6 +110,13 @@ struct HyperConnection final {
   static void addLoopEntry(metal::CommandGraph &graph, const HyperLoopEntry &entry, HyperShape shape, uint32_t rows);
   static void addLoopMixer(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer delta,
                            metal::MetalBuffer kappa, metal::MetalBuffer gamma, HyperShape shape, uint32_t rows);
+  // In-place per-lane residual steering on Qwen4 fp32 streams (decode/verify).
+  static void addPersonaSteer(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer delta,
+                              metal::MetalBuffer laneRows, std::span<const float> laneGains, uint32_t rows,
+                              uint32_t width, uint32_t lanes, uint32_t normMode, bool rmsPreserving);
+  // Raw fp32 copy of Qwen4 streams into a shared capture buffer (decode/verify).
+  static void addStreamCopy(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer destination,
+                            uint32_t rows, uint32_t width);
 };
 
 } // namespace splash::ops

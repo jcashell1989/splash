@@ -2479,9 +2479,11 @@ void Engine::finish(Request &active, EngineFinishReason reason,
   // lane's at the wall.
   const bool bounded =
       reason == EngineFinishReason::Length && completionTokens < active.request.maxNewTokens;
+  const std::string interoceptionJson =
+      reason != EngineFinishReason::Cancelled ? model_.takeInteroceptionJson(active.request.id) : std::string{};
   events_.completed(active.request.id, reason, bounded, active.promptTokens,
                     completionTokens, active.deduplicatedKvTokens, optionLogits,
-                    active.speculation);
+                    active.speculation, interoceptionJson);
   if (reason != EngineFinishReason::Cancelled)
     ++counters_.completed;
   const bool staged = reason != EngineFinishReason::Cancelled && saveStagedReply(active);

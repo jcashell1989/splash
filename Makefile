@@ -340,6 +340,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/Qwen4Loop.cpp \
 	runtime/model/Qwen4Steps.cpp \
 	runtime/model/Qwen4ExpTarget.cpp \
+	runtime/model/SamiraHooks.cpp \
 	runtime/model/Flint.cpp \
 	runtime/model/Inkling2Loop.cpp \
 	runtime/model/Inkling2LoopGguf.cpp \
