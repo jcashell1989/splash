@@ -1,5 +1,7 @@
 #include "model/Qwen4ExpTarget.hpp"
 
+#include "model/SamiraHooks.hpp"
+
 #include "metal/abi/BlockIndexer.h"
 #include "model/ExpertStore.hpp"
 #include "model/Qwen4Exp.hpp"
@@ -223,7 +225,20 @@ bool Qwen4ExpTarget::attends(uint32_t index) const {
   return std::holds_alternative<QwenAttentionWeights>(applications_[index]->mixer);
 }
 
+bool Qwen4ExpTarget::isLastPassOfLayer(uint32_t index, uint32_t weightLayer) const {
+  const LayerLoop loop = weights_.layout.loop();
+  if (loop.weightLayer(index) != weightLayer) return false;
+  return !loop.isLoopLayer(weightLayer) || loop.pass(index) + 1 == loop.passes;
+}
+
 bool Qwen4ExpTarget::defersCombine(uint32_t index) const {
+  if (persona_ && isLastPassOfLayer(index, weights_.layout.loop().weightLayer(index)) &&
+      persona_->steersLayer(weights_.layout.loop().weightLayer(index))) {
+    return false;
+  }
+  if (interoception_ && isLastPassOfLayer(index, interoception_->layer())) {
+    return false;
+  }
   const bool next = index + 1 < applications_.size();
   const bool readsStreams = next && (applications_[index + 1]->ple || loops(index + 1));
   return !readsStreams && (geometry_.draftReadsNextMix || !geometry_.captureSlot(index));
@@ -380,6 +395,21 @@ void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const 
   ops::MoE::addCombine(step.graph, step.ffn, *step.moe);
   if (!defersCombine(index))
     ops::HyperConnection::addCombine(step.graph, h.streams, h.branch, h.weights, hyperShape(geometry_), step.rows);
+  if (step.decode) {
+    const uint32_t weightLayer = weights_.layout.loop().weightLayer(index);
+    if (persona_ && isLastPassOfLayer(index, weightLayer) && step.decode->personaSteerActive) {
+      if (const metal::MetalBuffer *delta = persona_->deltaBuffer(weightLayer)) {
+        ops::HyperConnection::addPersonaSteer(step.graph, h.streams, *delta, step.buffers.laneRows,
+                                              step.decode->personaLaneGains, step.rows, geometry_.streamWidth(),
+                                              step.decode->step.lanes, persona_->normMode(),
+                                              persona_->rmsPreserving());
+      }
+    }
+    if (interoception_ && isLastPassOfLayer(index, interoception_->layer()) && step.decode->interoceptionStreams) {
+      ops::HyperConnection::addStreamCopy(step.graph, h.streams, step.decode->interoceptionStreams, step.rows,
+                                          geometry_.streamWidth());
+    }
+  }
   // The draft reads a decode step's every row of the layers it captures: the
   // mean of their streams, unless it reads the next layer's mix
   // (addPrefillLayer).

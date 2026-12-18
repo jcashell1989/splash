@@ -35,6 +35,9 @@ class PageStorage;
 
 namespace splash::model {
 
+class PersonaSteeringHook;
+class InteroceptionHook;
+
 // Every Qwen family binds these mixer tensors per layer, a GDN or an
 // attention; their FFNs differ.
 struct QwenGdnWeights final {
@@ -368,6 +371,9 @@ struct QwenTargetDecodeBuffers final {
   metal::MetalBuffer capturedTargetHidden;
   metal::MetalBuffer finalHidden;
   metal::MetalBuffer logits;
+  bool personaSteerActive = false;
+  std::array<float, ExecutionLimits::maximumBatchWidth> personaLaneGains{};
+  metal::MetalBuffer interoceptionStreams;
 };
 
 // A chunk of a prefill command: `rows` rows of its lanes' sequences, packed
@@ -526,6 +532,7 @@ public:
   virtual void deferPrefill() {}
   [[nodiscard]] virtual uint64_t deferredPrefillBytes() const noexcept { return 0; }
   virtual void restorePrefill() {}
+  virtual void setSamiraHooks(const PersonaSteeringHook *, const InteroceptionHook *) {}
 
   [[nodiscard]] const ops::Projection &
   vocabularyProjection() const noexcept;

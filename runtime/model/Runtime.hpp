@@ -69,6 +69,7 @@ public:
   [[nodiscard]] uint64_t releaseIdleBuffer(bool keepLane) noexcept override;
   [[nodiscard]] std::optional<std::string>
   provideMask(uint64_t requestId, std::span<const uint32_t> words, std::span<const uint32_t> forced) override;
+  [[nodiscard]] std::string takeInteroceptionJson(uint64_t requestId) override;
   void end(uint64_t requestId) override;
   void releaseIdleMemory(double nowMilliseconds) override;
 

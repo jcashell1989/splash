@@ -32,6 +32,10 @@ public:
   void deferPrefill() override { steps_.deferPrefill(); }
   [[nodiscard]] uint64_t deferredPrefillBytes() const noexcept override { return steps_.deferredPrefillBytes(); }
   void restorePrefill() override { steps_.restorePrefill(); }
+  void setSamiraHooks(const PersonaSteeringHook *persona, const InteroceptionHook *interoception) override {
+    persona_ = persona;
+    interoception_ = interoception;
+  }
   [[nodiscard]] std::vector<metal::MetalBuffer> addPrefill(metal::CommandGraph &graph,
                                                            std::span<const QwenTargetPrefillChunk> chunks,
                                                            const kv::PageStorage &kv, SpilledKvReads &spilled,
@@ -146,8 +150,12 @@ private:
   // Each layer application's weight layer (Qwen4ExpLayout::loop), every layer
   // its own without a loop.
   std::vector<const Qwen4ExpLayerWeights *> applications_;
+  [[nodiscard]] bool isLastPassOfLayer(uint32_t index, uint32_t weightLayer) const;
+
   // The step scratch and the inputs the target makes of a step's tokens.
   Qwen4Steps steps_;
+  const PersonaSteeringHook *persona_ = nullptr;
+  const InteroceptionHook *interoception_ = nullptr;
 };
 
 } // namespace splash::model

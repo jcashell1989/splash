@@ -1,3 +1,7 @@
+#include "model/SamiraHooks.hpp"
+#include <cstring>
+#include <fstream>
+#include <unistd.h>
 // Qwen3.8-Flash-Next's kernels (kernels/shared/hyper_connection.metal,
 // ngram_embedding.metal and block_indexer.metal) through ops::HyperConnection,
 // ops::NgramEmbedding and ops::BlockIndexer, against fp64 CPU references of the
@@ -2929,6 +2933,199 @@ void pleExtentsTest(MetalBackend &backend) {
 
 } // namespace
 
+
+void samiraPersonaSteerMetalTest(MetalBackend &backend) {
+  std::mt19937 rng(42);
+  const uint32_t width = 8192;
+  const uint32_t lanes = 3;
+  const uint32_t rows = 7;
+  const auto orig = randoms(rng, rows * width, 2.0f);
+  const auto delta = randoms(rng, width, 0.1f);
+  const std::vector<SplashLaneRows> layout = {{0, 2}, {2, 3}, {5, 2}};
+  const std::array<float, 3> gains = {0.0f, 0.65f, -0.25f};
+
+  // Case A: normMode = 0 (relative), rmsPreserving = true
+  {
+    MetalBuffer streams = upload(backend, orig);
+    CommandGraph graph;
+    ops::HyperConnection::addPersonaSteer(graph, streams, upload(backend, delta), upload(backend, layout),
+                                          gains, rows, width, lanes, 0, true);
+    run(backend, graph);
+    const auto got = download<float>(streams, orig.size());
+
+    bool bitExactZero = true;
+    for (uint32_t i = 0; i < 2 * width; ++i) {
+      if (std::memcmp(&got[i], &orig[i], sizeof(float)) != 0) bitExactZero = false;
+    }
+    check(bitExactZero, "persona steer: gain==0 lane is bit-exact untouched");
+
+    double maxErr = 0.0;
+    for (uint32_t r = 2; r < rows; ++r) {
+      const float gain = (r < 5) ? gains[1] : gains[2];
+      double sumSq = 0.0;
+      for (uint32_t i = 0; i < width; ++i) {
+        const double v = orig[r * width + i];
+        sumSq += v * v;
+      }
+      const double origNorm = std::sqrt(sumSq + 1e-8);
+      const double origRms = std::sqrt(sumSq / double(width) + 1e-8);
+      const double scale = double(gain) * origNorm;
+      double newSumSq = 0.0;
+      for (uint32_t i = 0; i < width; ++i) {
+        const double y = double(orig[r * width + i]) + scale * double(delta[i]);
+        newSumSq += y * y;
+      }
+      const double newRms = std::sqrt(newSumSq / double(width) + 1e-8);
+      const double factor = origRms / newRms;
+      for (uint32_t i = 0; i < width; ++i) {
+        const double ref = (double(orig[r * width + i]) + scale * double(delta[i])) * factor;
+        maxErr = std::max(maxErr, std::abs(double(got[r * width + i]) - ref));
+      }
+    }
+    check(maxErr < 2e-5, "persona steer: relative + rms_preserving matches CPU reference");
+  }
+
+  // Case B: normMode = 1 (absolute), rmsPreserving = false
+  {
+    MetalBuffer streams = upload(backend, orig);
+    CommandGraph graph;
+    ops::HyperConnection::addPersonaSteer(graph, streams, upload(backend, delta), upload(backend, layout),
+                                          gains, rows, width, lanes, 1, false);
+    run(backend, graph);
+    const auto got = download<float>(streams, orig.size());
+    double maxErr = 0.0;
+    for (uint32_t r = 2; r < rows; ++r) {
+      const float gain = (r < 5) ? gains[1] : gains[2];
+      for (uint32_t i = 0; i < width; ++i) {
+        const double ref = double(orig[r * width + i]) + double(gain) * double(delta[i]);
+        maxErr = std::max(maxErr, std::abs(double(got[r * width + i]) - ref));
+      }
+    }
+    check(maxErr < 1e-5, "persona steer: absolute + additive matches CPU reference");
+  }
+}
+
+void samiraStreamCopyMetalTest(MetalBackend &backend) {
+  std::mt19937 rng(43);
+  const uint32_t rows = 5, width = 8192;
+  const auto src = randoms(rng, rows * width, 3.0f);
+  MetalBuffer dst = backend.allocateBuffer(uint64_t{rows} * width * sizeof(float),
+                                           splash::metal::BufferStorage::Shared, "stream_copy_dst");
+  CommandGraph graph;
+  ops::HyperConnection::addStreamCopy(graph, upload(backend, src), dst, rows, width);
+  run(backend, graph);
+  const auto got = download<float>(dst, src.size());
+  const bool exact = std::memcmp(got.data(), src.data(), src.size() * sizeof(float)) == 0;
+  check(exact, "stream copy: bit-exact fp32 copy across 8192-wide rows");
+}
+
+void samiraHooksUnitTest(MetalBackend &backend) {
+  using namespace splash::model;
+  PersonaPhaseState phase;
+  check(phase.inThink && !phase.inToolCall, "persona phase starts in think");
+  phase.observeToken(kSamiraThinkEndTokenId);
+  check(!phase.inThink && !phase.inToolCall, "persona phase exits think on 248069");
+  phase.observeToken(kSamiraToolCallStartTokenId);
+  check(phase.inToolCall, "persona phase enters tool_call on 248058");
+  phase.observeToken(kSamiraToolCallEndTokenId);
+  check(!phase.inToolCall, "persona phase exits tool_call on 248059");
+  phase.observeToken(kSamiraThinkStartTokenId);
+  check(phase.inThink, "persona phase re-enters think on 248068");
+
+  auto s1 = PersonaSteeringHook::parseScaleText("{\"scale\": 0.65}", 0.5f);
+  auto s2 = PersonaSteeringHook::parseScaleText("{\"enabled\": false, \"scale\": 0.9}", 0.5f);
+  auto s3 = PersonaSteeringHook::parseScaleText("0.85\n", 0.5f);
+  auto s4 = PersonaSteeringHook::parseScaleText("{\"scale\": 99.0}", 0.5f);
+  auto s5 = PersonaSteeringHook::parseScaleText("not-a-number", 0.5f);
+  check(s1.has_value() && std::abs(*s1 - 0.65f) < 1e-6f, "parseScaleText parses JSON scale");
+  check(s2.has_value() && *s2 == 0.0f, "parseScaleText honors enabled:false");
+  check(s3.has_value() && std::abs(*s3 - 0.85f) < 1e-6f, "parseScaleText parses bare float");
+  check(s4.has_value() && *s4 == 1.0f, "parseScaleText clamps scale to 1.0");
+  auto s6 = PersonaSteeringHook::parseScaleText("{\"scale\": 0", 0.5f);
+  check(!s5.has_value(), "parseScaleText rejects garbage");
+  check(!s6.has_value(), "parseScaleText rejects truncated JSON");
+
+  const std::filesystem::path tmpDir = std::filesystem::temp_directory_path();
+  const std::filesystem::path smprPath = tmpDir / ("splash_test_smpr_" + std::to_string(getpid()) + ".bin");
+  const std::filesystem::path sminPath = tmpDir / ("splash_test_smin_" + std::to_string(getpid()) + ".bin");
+  {
+    std::ofstream f(smprPath, std::ios::binary);
+    const char magic[4] = {'S', 'M', 'P', 'R'};
+    const uint32_t header[5] = {1u, 4u, 0u, 1u, 0u};
+    const float scales[2] = {0.45f, 1.0f};
+    const uint32_t layerCount = 1u;
+    const uint32_t layerIdx = 15u;
+    const float delta[4] = {0.1f, -0.2f, 0.3f, -0.4f};
+    f.write(magic, 4);
+    f.write(reinterpret_cast<const char *>(header), sizeof(header));
+    f.write(reinterpret_cast<const char *>(scales), sizeof(scales));
+    f.write(reinterpret_cast<const char *>(&layerCount), sizeof(layerCount));
+    f.write(reinterpret_cast<const char *>(&layerIdx), sizeof(layerIdx));
+    f.write(reinterpret_cast<const char *>(delta), sizeof(delta));
+  }
+  auto persona = PersonaSteeringHook::load(smprPath, &backend, 4, 0.65f, std::nullopt);
+  check(persona != nullptr && persona->steersLayer(15) && !persona->steersLayer(16) &&
+            persona->deltaBuffer(15) != nullptr,
+        "persona hook loads SMPR and uploads Metal delta buffer");
+  if (persona) {
+    PersonaPhaseState st;
+    check(std::abs(persona->gainFor(st, 0.65f) - 0.65f * 0.45f) < 1e-6f,
+          "persona dual_phase think gain");
+    st.observeToken(kSamiraThinkEndTokenId);
+    check(std::abs(persona->gainFor(st, 0.65f) - 0.65f) < 1e-6f,
+          "persona dual_phase reply gain");
+    st.observeToken(kSamiraToolCallStartTokenId);
+    check(persona->gainFor(st, 0.65f) == 0.0f, "persona tool_call suppresses gain to 0");
+  }
+
+  {
+    std::ofstream f(sminPath, std::ios::binary);
+    const char magic[4] = {'S', 'M', 'I', 'N'};
+    const std::string ver = "v2_test";
+    const uint32_t header[6] = {1u, 24u, 4u, 16u, 2u, static_cast<uint32_t>(ver.size())};
+    const float globalMean[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+    float wPcaT[64]{};
+    wPcaT[0] = 1.0f;
+    wPcaT[5] = 1.0f;
+    const float wAxesT[8] = {1, 0, 0, 0, 0, 1, 0, 0};
+    const float axisMean[2] = {0.0f, 0.0f};
+    const float axisStd[2] = {2.0f, 4.0f};
+    f.write(magic, 4);
+    f.write(reinterpret_cast<const char *>(header), sizeof(header));
+    f.write(ver.data(), static_cast<std::streamsize>(ver.size()));
+    f.write(reinterpret_cast<const char *>(globalMean), sizeof(globalMean));
+    f.write(reinterpret_cast<const char *>(wPcaT), sizeof(wPcaT));
+    f.write(reinterpret_cast<const char *>(wAxesT), sizeof(wAxesT));
+    f.write(reinterpret_cast<const char *>(axisMean), sizeof(axisMean));
+    f.write(reinterpret_cast<const char *>(axisStd), sizeof(axisStd));
+  }
+  auto intero = InteroceptionHook::load(sminPath, 4);
+  check(intero != nullptr && intero->layer() == 24 && intero->basisVersion() == "v2_test",
+        "interoception hook loads SMIN binary");
+  if (intero) {
+    InteroceptionState ist;
+    const float row0[4] = {3.0f, 4.0f, 0.0f, 0.0f};
+    const float row1[4] = {5.0f, 4.0f, 0.0f, 0.0f};
+    const float row2[4] = {99.0f, 99.0f, 0.0f, 0.0f};
+    intero->observeToken(ist, row0, 100);
+    intero->observeToken(ist, row1, 101);
+    intero->observeToken(ist, row2, kSamiraThinkEndTokenId);
+    intero->observeToken(ist, row2, 102);
+    check(!ist.inThink && ist.thinkTokens == 2, "interoception stops on </think> (248069)");
+    const std::string json = intero->finalizeJson(ist);
+    check(json.find("\"layer\":24") != std::string::npos &&
+              json.find("\"basis\":\"v2_test\"") != std::string::npos &&
+              json.find("\"think_tokens\":2") != std::string::npos &&
+              json.find("\"s\":[1.5,1]") != std::string::npos &&
+              json.find("\"s_tokens\":[[1,1],[2,1]]") != std::string::npos,
+          "interoception finalizeJson matches expected values");
+  }
+
+  std::error_code ec;
+  std::filesystem::remove(smprPath, ec);
+  std::filesystem::remove(sminPath, ec);
+}
+
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
     try {
@@ -3022,6 +3219,9 @@ int main(int argc, const char *argv[]) {
         pleHashTreeRows(backend);
         hyperExtentsTest(backend);
         pleExtentsTest(backend);
+        samiraPersonaSteerMetalTest(backend);
+        samiraStreamCopyMetalTest(backend);
+        samiraHooksUnitTest(backend);
       }
     } catch (const std::exception &error) {
       std::cerr << "qwen4 kernel test error: " << error.what() << '\n';

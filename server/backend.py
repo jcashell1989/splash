@@ -137,6 +137,16 @@ class ReasoningRequest:
     template: str | None = None
 
 
+def _parse_interoception(raw: str) -> dict | None:
+    if not raw:
+        return None
+    try:
+        parsed = json_codec.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 @dataclass
 class NativeResult:
     reason: str
@@ -157,6 +167,7 @@ class NativeResult:
     # The engine ended the response at a bound of its own, short of
     # max_new_tokens: what the SSD cache or memory holds of its context.
     bounded: bool = False
+    interoception: dict | None = None
 
     @functools.cached_property
     def metrics(self):
@@ -1710,6 +1721,7 @@ class NativeBackend:
                 accepted_draft_tokens=done.accepted_draft_tokens,
                 draft_cycles=done.draft_cycles,
                 bounded=done.bounded,
+                interoception=_parse_interoception(done.interoception_json),
             )
             if job.latency is not None:
                 latency = result.metrics["request_latency"]
