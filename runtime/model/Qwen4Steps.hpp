@@ -175,6 +175,7 @@ private:
     uint64_t fixedBytes;
     bool carried;
     uint64_t offset;
+    bool shared = false;
   };
 
   // Stages from `store` the rows, of rowBytes each, of the first `count` row
@@ -193,11 +194,12 @@ private:
   // for a table in memory.
   uint64_t pleRowBytes_ = 0;
   bool looped_ = false;
-  // The prefill scratch: its tensors, a carried one's per chunk, then each
-  // chunk's QSA blocks from byte prefillBlocksOffset_. The decode scratch:
-  // its tensors for a step's most rows, then each lane's QSA blocks from byte
-  // decodeBlocksOffset_ and the tokens before its rows from byte
-  // decodePriorOffset_.
+  // The prefill buffer holds its fixed tensors, one per chunk for
+  // carried tensors, and the transient mix and selection workspace
+  // shared by both kinds of step. The chunks' QSA blocks follow from
+  // prefillBlocksOffset_. The decode buffer holds its fixed tensors,
+  // each lane's QSA blocks from decodeBlocksOffset_ and the tokens
+  // before its rows from decodePriorOffset_.
   metal::MetalBuffer prefill_;
   metal::MetalBuffer decode_;
   std::vector<Placed> prefillTensors_;

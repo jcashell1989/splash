@@ -179,19 +179,22 @@ uint64_t bytesOf(const Tensor &tensor, uint64_t rows) noexcept { return tensor.r
 // attention consumes the block lists before the next mix. Keep anything
 // needed later (notably the PLE convolution history and verify keys), all
 // CPU inputs and the zero-initialized buffers out of this shared region.
-uint64_t place(std::vector<Tensor> &ts, uint32_t rows, uint32_t chunks) {
-  uint64_t shared = 0, end = 0;
+// The GPU finishes each mix and selection within a layer. Even when
+// prefill pauses between layers for a verify, neither step has a live
+// value here. Hold the larger workspace once, in the prefill buffer.
+uint64_t place(std::vector<Tensor> &ts, uint32_t rows, uint32_t chunks, uint64_t &workspace) {
+  uint64_t fixed = 0;
   for (const Phase phase : {Phase::Fixed, Phase::Mix, Phase::Select}) {
-    uint64_t cursor = shared;
+    uint64_t cursor = 0;
     for (Tensor &tensor : ts) {
       if (tensor.phase != phase) continue;
       tensor.offset = cursor;
       cursor += alignUp(bytesOf(tensor, rows)) * (tensor.carried ? chunks : 1);
     }
-    if (phase == Phase::Fixed) shared = cursor;
-    end = std::max(end, cursor);
+    if (phase == Phase::Fixed) fixed = cursor;
+    else workspace = std::max(workspace, cursor);
   }
-  return end;
+  return fixed;
 }
 
 struct Layout final {
@@ -206,9 +209,14 @@ struct Layout final {
 
 Layout layout(const QwenTargetGeometry &g, uint64_t pleRowBytes, uint32_t chunks, bool looped) {
   Layout result{tensors(g, pleRowBytes, false, looped), tensors(g, pleRowBytes, true, looped)};
-  result.prefillBlocks = place(result.prefill, kChunkRows, chunks);
+  uint64_t workspace = 0;
+  result.prefillBlocks = place(result.prefill, kChunkRows, chunks, workspace);
+  result.decodeBlocks = place(result.decode, decodeStorageRows(g.lanes), 1, workspace);
+  for (auto *tensors : {&result.prefill, &result.decode})
+    for (Tensor &tensor : *tensors)
+      if (tensor.phase != Phase::Fixed) tensor.offset += result.prefillBlocks;
+  result.prefillBlocks += workspace;
   result.prefillBytes = result.prefillBlocks + alignUp(chunkBlockBytes(g)) * chunks;
-  result.decodeBlocks = place(result.decode, decodeStorageRows(g.lanes), 1);
   result.decodePrior = result.decodeBlocks + alignUp(g.lanes * kLaneBlockBytes);
   result.decodeBytes = result.decodePrior + alignUp(bytesFor<uint32_t>(g.lanes * priorCount(g)));
   return result;
@@ -254,7 +262,8 @@ Qwen4Steps::Qwen4Steps(const Qwen4ExpWeights &weights, const QwenTargetGeometry 
   for (const Tensor &tensor : bytes.prefill)
     prefillTensors_.push_back({tensor.field, tensor.rowBytes, tensor.fixedBytes, tensor.carried, tensor.offset});
   for (const Tensor &tensor : bytes.decode)
-    decodeTensors_.push_back({tensor.field, tensor.rowBytes, tensor.fixedBytes, tensor.carried, tensor.offset});
+    decodeTensors_.push_back({tensor.field, tensor.rowBytes, tensor.fixedBytes, tensor.carried, tensor.offset,
+                              tensor.phase != Phase::Fixed});
   // The rows the MoE adds a block's output to, and the mix norms' counters.
   for (const Qwen4Scratch &scratch : {prefillScratch(0), verifyScratch(decodeStorageRows(geometry_.lanes))})
     for (const metal::MetalBuffer &zeros : {scratch.zeros, scratch.normCounters})
@@ -358,7 +367,8 @@ Qwen4Scratch Qwen4Steps::verifyScratch(uint32_t rows) const {
                        .listStride = listStride(geometry_),
                        .keyLayerRows = geometry_.stepRows()};
   for (const Placed &tensor : decodeTensors_)
-    scratch.*tensor.field = backend_.view(decode_, tensor.offset, tensor.rowBytes * rows + tensor.fixedBytes);
+    scratch.*tensor.field =
+        backend_.view(tensor.shared ? prefill_ : decode_, tensor.offset, tensor.rowBytes * rows + tensor.fixedBytes);
   return scratch;
 }
 

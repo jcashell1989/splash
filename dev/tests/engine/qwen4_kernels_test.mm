@@ -2302,6 +2302,11 @@ void qsaScratchCoversWindow(MetalBackend &backend) {
                   separate(s->pleConvolution, s->normalized) && separate(s->qsaKeys, s->pleGated),
               "QSA reuses mix scratch and preserves convolution and key history");
       }
+      check(prefill.normalized.contents() == verify.normalized.contents() &&
+                prefill.qsaScores.contents() != nullptr && !separate(prefill.qsaScores, verify.qsaScores) &&
+                separate(prefill.streams, verify.streams) && separate(prefill.pleIndices, verify.pleIndices) &&
+                separate(prefill.qsaScores, verify.qsaKeys) && separate(prefill.zeros, verify.qsaScores),
+            "prefill and verify share only transient mix and selection workspace");
       if (!nativeScores) nativeScores = scores;
       const std::string name = std::string(family) + "'s " + std::to_string(window) + "-token window";
       check(geometry.contextTokens() == window && selects(prefill, kChunk, {window - kChunk}) &&
