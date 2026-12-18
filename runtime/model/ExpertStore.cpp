@@ -885,14 +885,18 @@ void ExpertStore::Impl::stage(uint32_t index, uint32_t capacity, ExpertStoreStat
   threadgroups[2] = 3;
 }
 
-// Order predictions of absent experts by summed routing weight. On decode
-// weight each by how often the block actually needed that prediction.
+// For a softmax decode, a winner well above the last selected
+// expert is more likely to survive the next mix. Use that ratio
+// within each row and favor one clear winner over many close calls.
+// The sum across rows still rewards repeat selections. Weight each
+// decode guess by how often this block needed it.
 std::span<const uint32_t> ExpertStore::Impl::predictedExperts(uint32_t index, uint32_t rows,
                                                                const RoutedRows &routed) {
   const Block &block = blocks[index];
   const auto *selected = static_cast<const uint32_t *>(predictionRoutes.contents());
   const auto *weights = static_cast<const float *>(predictionWeights.contents());
   const uint32_t routes = shape.routesPerToken();
+  const bool relative = routed.lanes && shape.router == ops::MoeRouter::Softmax;
   predictionOrder.clear();
   for (uint32_t row = 0; row < rows; ++row) {
     if (!routed.routes(row)) continue;
@@ -905,7 +909,15 @@ std::span<const uint32_t> ExpertStore::Impl::predictedExperts(uint32_t index, ui
         sum = 0;
         predictionOrder.push_back(expert);
       }
-      sum += weights[at];
+      if (relative) {
+        const float last = weights[uint64_t{row} * routes + shape.expertsPerToken - 1];
+        const float ratio = std::min(16.0f, weights[at] / std::max(last, 1.0e-20f));
+        const float square = ratio * ratio;
+        const float fourth = square * square;
+        sum += fourth * fourth;
+      } else {
+        sum += weights[at];
+      }
     }
   }
   if (routed.lanes) {
@@ -914,8 +926,13 @@ std::span<const uint32_t> ExpertStore::Impl::predictedExperts(uint32_t index, ui
   }
   std::ranges::stable_sort(predictionOrder, std::ranges::greater{},
                            [&](uint32_t expert) { return predictionSum[expert]; });
+  // Below the prior for a single last-place selection, skip the
+  // read but keep the guess in predictionOrder to train on it.
+  size_t count = predictionOrder.size();
+  if (relative)
+    while (count && predictionSum[predictionOrder[count - 1]] < 1.0f / 3) --count;
   for (const uint32_t expert : predictionOrder) predictionSum[expert] = -1;
-  return predictionOrder;
+  return {predictionOrder.data(), count};
 }
 
 // Plans a read-ahead of block `index`'s experts `experts` (most likely
@@ -1311,8 +1328,7 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, boo
     if (predicted) {
       const uint32_t next = index + 1;
       planAhead(next, predictedExperts(next, rows, routed), use);
-      // More selective cutoffs save bytes but leave the GPU waiting
-      // for too many reads. Skip only guesses below half the prior.
+      // Skip even a clear winner below half the prior hit rate.
       if (routed.lanes) {
         const Block &block = blocks[next];
         std::erase_if(plan.experts, [&](uint32_t expert) { return block.reuse[expert].confidence() < 1.0f / 6; });

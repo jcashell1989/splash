@@ -2723,12 +2723,17 @@ streams, writing to the branch the preceding mix has just consumed. This
 leaves both the actual routing input and the current injection weights
 intact. Other steps predict from the current input.
 
-For each absent expert in a decode prediction, multiply its summed
-routing weights by the fraction of its predictions that needed a read.
-Start with one hit in three guesses, halve the counts at 48 observations
-and skip reads below half that starting rate. When the next block runs,
-update the estimates for every guess, including those skipped or still
-waiting. A change in the request can make them useful again.
+For softmax decode, score each absent expert by its weight divided
+by the last winner's weight on that row. Cap that ratio at 16 and
+raise it to the eighth power to favor a clear winner over several
+close calls. Other routes use their weights directly.
+
+Sum over rows and multiply decode scores by the fraction of guesses
+that needed a read. Start with one hit in three guesses and halve the
+counts at 48 observations. Skip reads below half the initial hit rate.
+For softmax decode also skip a score below one third, the initial score
+of a single last-place winner. When the next block runs, update the
+estimates for every guess, including those skipped or still waiting.
 
 **Expert reuse** (`ExpertStore::Impl::route`). All experts of a load
 that are already resident are pinned before the load claims slots for

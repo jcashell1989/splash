@@ -58,9 +58,9 @@
 // of its next round, or after a single round the next block's experts
 // that are likely routed and not resident, those the next block's router
 // picks from this block's input or an estimate of the next block's input
-// (Qwen4ExpTarget), by their summed routing weights. For decode, weight
-// each guess by the fraction of that expert's past guesses that proved
-// useful. Predictions affect only reads. The router still decides which
+// (Qwen4ExpTarget). Rank by summed routing weight, or on softmax
+// decode, by the margin over each row's last winner. Scale decode
+// guesses by their observed hit rate. Only the router decides which
 // experts run. A long chunk (rows * topK >= 3 * experts) routes nearly
 // every expert of the next block. Fetch the first block's missing
 // experts before the first command. A host step after each block's last
