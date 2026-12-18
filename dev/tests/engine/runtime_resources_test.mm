@@ -13,6 +13,7 @@
 #include "model/ModelSizing.hpp"
 #include "model/Qwen4Exp.hpp"
 #include "model/Runtime.hpp"
+#include "model/WeightImages.hpp"
 #include "model/RuntimeArenas.hpp"
 #include "model/SparseRowStore.hpp"
 #include "model/SsdReaders.hpp"
@@ -209,7 +210,10 @@ void testStreamableWeightsAreWhatLoads(const RuntimeResourcesConfig &config) {
       backend, root, config.model, {.expertMemoryBytes = weights.expertMinimumBytes, .readers = readers});
   require(streamed.expertStore() && streamed.expertStore()->stats().slots == kMoeExperts &&
               allocated(streamed) <= weights.loadedBytes + weights.expertMinimumBytes,
-          "the smallest store did not hold a layer's experts within its bytes");
+          "the smallest store did not hold a layer's experts within its bytes: " +
+              std::to_string(streamed.expertStore() ? streamed.expertStore()->stats().slots : 0) + " slots, " +
+              std::to_string(allocated(streamed)) + " bytes, planned " +
+              std::to_string(weights.loadedBytes + weights.expertMinimumBytes));
   const std::array<const model::LoadedModel *, 2> loads{&whole, &streamed};
   requireArenasPlannedFromTheFiles(backend, config, loads, 0);
   const ops::ExecutionPlans operators(backend.capabilities(),
@@ -1122,10 +1126,41 @@ void testYarnRuntime(const char *metallibPath) {
   const EngineMemoryBreakdown &budget = resources->memoryPlan().breakdown();
   std::unique_ptr<model::RuntimeModel> runtime;
   require(static_cast<bool>(admit(budget.sharedPrefillBytes + budget.sharedDecodeBytes, [&] {
-            const model::PrefillArena arena(context.backend, geometry, context.operators);
-            require(std::memcmp(arena.get(model::PrefillTensor::TargetInverseFrequencies).contents(),
-                                expected.data(), sizeof(expected)) == 0,
-                    "the prefill arena does not hold YaRN's frequencies");
+            model::PrefillArena arena(context.backend, geometry, context.operators, 65536, 16384);
+            const auto frequencies = arena.get(model::PrefillTensor::TargetInverseFrequencies);
+            const auto carried = arena.get(model::PrefillTensor::Captured, 0);
+            const auto reply = arena.borrowTarget(context.backend, 16384, 1);
+            const uint64_t ready = arena.bytes();
+            require(reply && carried && ready == model::prefillArenaBytes(geometry, context.operators) &&
+                        std::memcmp(frequencies.contents(), expected.data(), sizeof(expected)) == 0,
+                    "the prefill arena does not hold YaRN's frequencies and a reply");
+            auto *marker = static_cast<uint32_t *>(reply.contents());
+            *marker = 1234;
+            const auto first = arena.borrowTarget(context.backend, 16384, 0);
+            require(first && first.contents() != reply.contents(), "reply slots overlap");
+            auto *previous = static_cast<uint32_t *>(first.contents());
+            *previous = 4321;
+            const auto staging = arena.decodeStaging();
+            require(staging.contents() && staging.sizeBytes() == 65536, "no prefill space to borrow for experts");
+            std::memset(staging.contents(), 0x56, staging.sizeBytes());
+            require(*previous == 4321 && *marker == 1234, "expert reads wrote into a reply slot");
+            arena.defer(context.backend, true);
+            const uint64_t decoding = arena.bytes();
+            require(decoding && decoding < ready && arena.deferredBytes() == ready - decoding &&
+                        !carried.allocatedBytes() && reply.allocatedBytes() && *marker == 1234 &&
+                        std::memcmp(frequencies.contents(), expected.data(), sizeof(expected)) == 0,
+                    "decode lost its reply or frequencies, or pinned the prompt rows");
+            arena.restore(context.backend, geometry);
+            require(!arena.deferredBytes() && arena.bytes() == ready && carried.allocatedBytes() && *marker == 1234,
+                    "a new prompt did not restore the rows or changed a staged reply");
+            arena.defer(context.backend, true);
+            arena.defer(context.backend, false);
+            require(!arena.bytes() && arena.deferredBytes() == ready && !reply.allocatedBytes(),
+                    "a reply pinned the arena with no active lane");
+            arena.restore(context.backend, geometry);
+            require(!arena.deferredBytes() && arena.bytes() == ready &&
+                        std::memcmp(frequencies.contents(), expected.data(), sizeof(expected)) == 0,
+                    "the restored workspace lost YaRN's frequencies");
           })),
           "the YaRN prefill arena was refused");
   require(static_cast<bool>(admit(budget.sharedPrefillBytes + budget.sharedDecodeBytes,
@@ -1846,17 +1881,10 @@ void testRelaunchKeepsTheSpilledContext(const char *metallibPath) {
           "a relaunch for --max-context served less than its first engine's context for want of SSD room");
 }
 
-// An automatic expert store keeps every slot as its floor only where the run
-// spills, except at its smallest size, where every slot is its floor at any
-// share. A byte short of the least budget that loads every expert,
-// Flash-Next's experts stream through a store the plan sizes beside a spill,
-// all of it its floor, in one load. Where the SSD cache's files then cannot
-// be made, the run serves without spilling: the weights load once more, and
-// the store keeps kExpertFloorShare of its slots, as in a run that cannot
-// spill. A budget lower by the experts' bytes above their smallest store
-// gives that store, beside a spill too: without the SSD cache's files it is
-// all its floor still, and the weights load as often as where the run
-// spills. Each start reports the store once, as the run serves it.
+// A spilling run starts at its reserved floor, even where it may borrow
+// chunks above it. A run that fails to open its spill file must remove
+// that loan and use the ordinary floor share. Check both the last budget
+// before all experts fit and the smallest store.
 void testAStoreKeepsTheFloorOfTheRunsSpill(const char *metallibPath) {
   const test::TemporaryDirectory root("splash-store-floor");
   RuntimeResourcesConfig config = flashNextConfig(metallibPath, root.path());
@@ -1871,9 +1899,9 @@ void testAStoreKeepsTheFloorOfTheRunsSpill(const char *metallibPath) {
   }
   config.maximumMemoryBytes = streams;
   const StreamedStart spilling = startStreamed(config);
-  require(spilling.tier && spilling.experts && spilling.experts->floorBytes == spilling.experts->capBytes &&
-              spilling.loads == 1,
-          "a store sized beside a spill did not keep all of it as its floor, in one load");
+  require(spilling.tier && spilling.experts && spilling.experts->liveBytes == spilling.experts->floorBytes &&
+              spilling.experts->floorBytes <= spilling.experts->capBytes && spilling.loads == 1,
+          "a store sized beside a spill did not start at its floor in one load");
   // A start of `at` with the temporary directory a regular file while the
   // runtime starts, where no file of the SSD cache can be made.
   const auto startClosed = [&](const RuntimeResourcesConfig &at) {
@@ -1897,7 +1925,7 @@ void testAStoreKeepsTheFloorOfTheRunsSpill(const char *metallibPath) {
     return closed;
   };
   const StreamedStart closed = startClosed(config);
-  require(!closed.tier && closed.experts && closed.experts->capBytes == spilling.experts->capBytes &&
+  require(!closed.tier && closed.experts && closed.experts->capBytes == spilling.experts->floorBytes &&
               closed.experts->floorBytes < closed.experts->capBytes && closed.loads == 2 &&
               occurrences(closed.log, "Routed experts stream") == 1 &&
               closed.log.find(std::to_string(static_cast<int>(model::kExpertFloorShare * 100)) +
@@ -1907,13 +1935,15 @@ void testAStoreKeepsTheFloorOfTheRunsSpill(const char *metallibPath) {
       model::streamableWeights(config.modelRoot, config.model, {.streamExperts = true});
   config.maximumMemoryBytes = streams - (weights.expertBytes - weights.expertMinimumBytes);
   const StreamedStart least = startStreamed(config), smallest = startClosed(config);
-  require(least.tier && least.experts && least.experts->capBytes == weights.expertMinimumBytes,
-          "a budget lower by the experts' bytes above their smallest store gave another store");
+  require(least.tier && least.experts && least.experts->floorBytes == weights.expertMinimumBytes &&
+              least.experts->liveBytes == least.experts->floorBytes && least.experts->capBytes > least.experts->floorBytes &&
+              least.loads == 1 && least.log.find("borrowed from unused KV spill") != std::string::npos,
+          "the smallest reserved store did not leave its loan for growth after warmup");
   require(!smallest.tier && smallest.experts && smallest.experts->capBytes == weights.expertMinimumBytes &&
-              smallest.experts->floorBytes == smallest.experts->capBytes && smallest.loads == least.loads &&
+              smallest.experts->floorBytes == smallest.experts->capBytes && smallest.loads == 2 &&
               occurrences(smallest.log, "Routed experts stream") == 1 &&
               smallest.log.find("100% of its slots") != std::string::npos,
-          "a store at its smallest size, sized beside a spill the run could not make, loaded again");
+          "the smallest store kept a loan after its spill file failed to open");
 }
 
 // A relaunch is planned as its first engine was. That of a server started
@@ -2213,6 +2243,11 @@ void testDecodeArenaHoldsAStepsPackedRows(const char *metallibPath) {
             "a lane's rows of a decode row tensor are not its packed rows");
   }
   const metal::MetalBuffer hidden = arena.target().get(model::TargetTensor::Hidden0);
+  const auto layout = model::targetArenaLayout(geometry.target, arena.target().shape());
+  const auto logits = arena.all(model::DecodeTensor::Logits);
+  require(at(logits) == at(hidden) + layout.carriedBytes &&
+              at(logits) + logits.sizeBytes() <= at(arena.all(model::DecodeTensor::InputTokens)),
+          "logits overlap live decode inputs or miss the transient workspace");
   const metal::MetalBuffer hiddenRows = arena.rows(model::TargetTensor::Hidden0, lane);
   require(hidden.sizeBytes() == kStepRows * hiddenRow && at(hiddenRows) == at(hidden) + lane.first * hiddenRow &&
               hiddenRows.sizeBytes() == lane.rows * hiddenRow,
@@ -2252,7 +2287,8 @@ void testLedgerAccountsSumToTheBackend(const RuntimeResourcesConfig &config) {
 // host's rule for growth leaves: on a roomy host to its cap, one logged
 // decision a chunk, and on a host whose spare memory keeps less than the
 // margin beyond the spare reserve not at all. The first control pass after
-// Ready gives nothing back. The starts ask for 98,304 tokens of context, KV
+// Ready returns the idle staging but keeps every slot. The starts ask for
+// 98,304 tokens of context, KV
 // of two extents, of which the engine at Ready holds the runway's one: the
 // store's growth does not rest on the memory Metal holds beside the
 // backend's buffers.
@@ -2278,8 +2314,13 @@ void testStartupGrowsByTheHostRule(const RuntimeResourcesConfig &config) {
                 " bytes, " + std::to_string(experts ? experts->grows : 0) + " grows, " + std::to_string(logged) +
                 " logged, " + std::to_string(memory.headroomBytes) + " bytes of headroom");
     static_cast<void>(roomy->controlPass(MemoryPressure::Normal));
-    require(roomy->resources().streamedExpertStats()->liveBytes == grown.liveBytes,
-            "the first control pass after Ready gave back what the start grew");
+    const auto idle = *roomy->resources().streamedExpertStats();
+    require(idle.liveBytes + grown.stagingBytes == grown.liveBytes && idle.deferredStagingBytes == grown.stagingBytes &&
+                idle.arenaBytes == grown.arenaBytes && idle.slots == grown.slots && idle.chunks == grown.chunks &&
+                idle.resident == grown.resident && idle.shrinks == grown.shrinks,
+            "the first control pass after Ready did not retain the arena and return just the staging: " +
+                std::to_string(idle.liveBytes) + " live, " + std::to_string(idle.deferredStagingBytes) +
+                " deferred of " + std::to_string(grown.liveBytes) + " bytes");
   }
   RuntimeResourcesConfig bounded = config;
   const uint64_t spareReserve =
@@ -2556,7 +2597,10 @@ void testDenseRuntimeBoundary(const char *metallibPath) {
 void testStreamedRuntimeBoundary(RuntimeResourcesConfig moe) {
   moe.maximumMemoryBytes = startStreamed(moe).minimumRequired - 1;
   const std::unique_ptr<RuntimeResources> resources = RuntimeResources::create(moe, 0);
+  resources->deferVisionWeights();
   const std::unique_ptr<model::Runtime> runtime = runtimeOf(*resources);
+  require(!resources->actualMemoryReport(runtime->actualRuntimeMemory()).visionWeightsBytes,
+          "the memory audit charged the deferred tower as resident");
   require(resources->streamedExpertStats().has_value(), "the MoE start did not stream its experts");
   require(runtime->commandLimits() == model::CommandLimits{.commandRows = 4 * kChunk,
                                                            .layers = kMoeLayers,
@@ -2573,6 +2617,19 @@ void testStreamedRuntimeBoundary(RuntimeResourcesConfig moe) {
   require(!runtime->pools()[0]->state().rebuildOnly && runtime->pools()[1]->state().rebuildOnly &&
               runtime->pools()[2]->state().rebuildOnly,
           "the store, which the lanes in service read through, is a pool a start may take, or its vision's are not");
+  // The tower is needed only between image admission and the last encode.
+  // Keep it through a short pause, without keeping it for the full model timeout.
+  const auto &images = resources->modelContext().model.images;
+  const uint64_t tower = images->deferredBytes();
+  require(tower && !images->released(), "the streamed model kept the vision tower");
+  for (double start : {0.0, 50'000.0}) {
+    images->restoreDeferred();
+    runtime->releaseIdleMemory(start);
+    runtime->releaseIdleMemory(start + 9'999);
+    require(!images->deferredBytes(), "vision weights were released during the keep-alive");
+    runtime->releaseIdleMemory(start + 10'000);
+    require(images->deferredBytes() == tower && !images->released(), "idle vision weights stayed resident");
+  }
   // The store starts at its floor: a unit it takes, then gives back.
   model::ElasticPool &experts = *runtime->pools()[0];
   metal::MetalBackend &backend = resources->backend();
@@ -2664,7 +2721,19 @@ void testSpilledRuntimeBoundary(const char *metallibPath) {
   std::array<uint64_t, 2> placed{};
   for (size_t index = 0; index < placed.size(); ++index)
     placed[index] = shortfallOf(needs[index].need);
+  const auto prefill = [&] { return runtime->actualRuntimeMemory().sharedPrefillActualAllocatedBytes; };
+  const uint64_t ready = prefill(), allocated = resources->backend().refreshMemoryStats().allocatedBytes;
+  runtime->releaseIdleMemory(0);
+  runtime->releaseIdleMemory(1);
+  const uint64_t released = allocated - resources->backend().refreshMemoryStats().allocatedBytes;
+  const auto *experts = context.model.expertStore();
+  const uint64_t stagingBytes = experts ? experts->deferredStagingBytes() : 0;
+  require(ready && !prefill() && released == ready + stagingBytes && (!experts || stagingBytes),
+          "an idle streamed model did not return the prompt and staging allocations");
   runtime->beginColdRequest(request, 0);
+  runtime->releaseIdleMemory(2);
+  require(prefill() == ready && (!experts || !experts->deferredStagingBytes()),
+          "a lane started or waited for prefill without the target scratch or staging");
   for (size_t index = 0; index < placed.size(); ++index) {
     const auto &[need, pool] = needs[index];
     const uint64_t shortfall = shortfallOf(need);
@@ -2699,6 +2768,11 @@ void testSpilledRuntimeBoundary(const char *metallibPath) {
           "a release of the pool or a decode's floor took the staging of a prompt that goes on");
   runtime->end(request.id);
   require(!staging.state().currentBytes, "the staging stayed once every request it was reserved for left");
+  runtime->releaseIdleMemory(3);
+  require(!prefill(), "a suspended request pinned prefill memory");
+  request.id = 912;
+  require(runtime->resume(request).granted() && prefill() == ready,
+          "a suspended prompt resumed without restoring the target scratch");
   runtime->end(912);
 }
 

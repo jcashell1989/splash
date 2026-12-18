@@ -199,11 +199,21 @@ inline void splash_sparse_softmax_lane(
     if (entry == SplashSparseNoEntry || !((entry >> (first_row + row)) & 1u))
       continue;
     const uint first = (entry >> SPLASH_ATTENTION_BLOCK_ROW_BITS) * SplashSparseBlockTokens;
-#pragma unroll
-    for (uint t = 0; t < SplashSparseBlockTokens; ++t)
-      if (first + t < causal_end &&
-          (first + t < anchor || ((ancestors >> min(first + t - anchor, 31u)) & 1u)))
-        allowed |= 1u << (slot * SplashSparseBlockTokens + t);
+    // One bit per token. The causal prefix may stop inside this block.
+    const uint count = min(SplashSparseBlockTokens, max(first, causal_end) - first);
+    uint bits = (1u << count) - 1;
+    if (tree.rows) {
+      // Before the anchor every token is on the path. Align the path
+      // bits to this block, keeping that prefix if it straddles the
+      // anchor. A tree holds at most 32 rows (ops/PagedAttention.cpp).
+      if (first < anchor) {
+        const uint prefix = min(SplashSparseBlockTokens, anchor - first);
+        bits &= (ancestors << prefix) | ((1u << prefix) - 1);
+      } else {
+        bits &= ancestors >> min(first - anchor, 31u);
+      }
+    }
+    allowed |= bits << (slot * SplashSparseBlockTokens);
   }
   float score[TokensPerLane];
 #pragma unroll

@@ -1065,7 +1065,13 @@ void runCase(id<MTLDevice> device, id<MTLCommandQueue> queue,
   const std::vector<BFloat16Bits> expectedQ8 = cpuReference(data, true);
   const std::vector<BFloat16Bits> expectedBf16 = cpuReference(data, false);
   const std::string name = pipelines.splitName + (qsa ? "_qsa" : "") + (tree ? "_tree" : "");
-  const auto run = [&](const Case &c) { return dispatch(device, queue, pipelines.split, pipelines.reduce, c, width); };
+  // The command buffers can retain both copies of a long history. Each
+  // dispatch returns only CPU vectors, so drain its Metal objects here.
+  const auto run = [&](const Case &c) {
+    @autoreleasepool {
+      return dispatch(device, queue, pipelines.split, pipelines.reduce, c, width);
+    }
+  };
   const Dispatch first = run(data);
   checkOutput(data, width, expectedQ8, expectedBf16, first.output, qualityGate, name);
   const Dispatch repeat = run(data);
@@ -1196,7 +1202,7 @@ void run(const char *libraryPath) {
   if (!library)
     throw std::runtime_error(error.localizedDescription.UTF8String);
   id<MTLCommandQueue> queue = [device newCommandQueue];
-  for (const Shape shape : kShapes) {
+  for (const Shape shape : kShapes) @autoreleasepool {
     // The INT8-query entries share their geometry's reduce.
     if (!shape.int8Queries)
       for (uint32_t splits : {1U, 3U, 7U, 32U, 65U, 128U}) {

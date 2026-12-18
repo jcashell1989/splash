@@ -509,6 +509,9 @@ struct MoeBuffers final {
   // prompt chunk has no lanes: every row routes.
   uint32_t lanes = 0;
   metal::MetalBuffer laneRows;
+  // Optional estimate of the next block's input for SSD read-ahead.
+  // The step's routing and all expert passes always use input.
+  metal::MetalBuffer predictionInput{};
 };
 
 // What a MoE block's combine reads (kernels/shared/moe.metal moe_combine):

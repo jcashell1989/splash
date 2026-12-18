@@ -231,6 +231,9 @@ uint32_t SlotRecycler::claim(uint64_t key, uint64_t load, bool chunk) {
         slot = replace(load, false);
       }
     } else {
+      // Replacing a freed frequent slot with a recent key can put T1
+      // and its ghosts over their joint bound even without a REPLACE.
+      if (recentGhosts_.count && recent_.count + recentGhosts_.count >= slots) dropGhost(recentGhosts_.head);
       slot = take(false);
     }
   }

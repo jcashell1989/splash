@@ -1665,6 +1665,43 @@ void testGrowthRetakesFreeRoomBeyondLaneDemand() {
   require(unitsAt(5 * kRegrowQuietSeconds) == 5, "the pool did not grow back after the quiet time");
 }
 
+// The spill floor belongs to requests. Borrowing unused space cannot
+// displace a prefix, block a start, or take the room a lane projects.
+void testExpertsBorrowFreeSpillMemory() {
+  Fixture fixture(host(32 * kGiB), 8 * kGiB);
+  FakeElasticPool experts("experts", fixture.memory, kGiB, 2, 6, 8, 2);
+  experts.borrowed = true;
+  fixture.memory.hold("weights", 2 * kGiB);
+  fixture.memory.hold("cache", kGiB);
+  TestSource cache("cache", &fixture.memory);
+  cache.units = {unit(1, kGiB)};
+  MemoryLedger &ledger = fixture.ledger();
+  ledger.addSource(cache);
+  ledger.addPool(experts);
+  ledger.setLanes(kGiB, std::nullopt);
+  fixture.governor->growToTargets(0, MemoryPressure::Normal);
+  require(experts.units() == 4 && cache.taken.empty() && !ledger.copyDemand(),
+          "the store displaced a prefix or grew into projected KV");
+  // The lane now uses the prefix and retains the same memory.
+  cache.units.clear();
+  fixture.memory.release("cache", kGiB);
+  fixture.memory.hold("kv", kGiB);
+  for (ClaimClass cls : {ClaimClass::Start, ClaimClass::InService}) {
+    const ClaimId claim = ledger.open(request(1, RequestPriority::Normal, cls));
+    const FreeResult freed = ledger.free(claim, {.bytes = kGiB}, 0, MemoryPressure::Normal);
+    require(freed.outcome == FreeOutcome::Met && freed.nowBytes == kGiB,
+            "a start or running lane could not reclaim borrowed memory");
+    ledger.close(claim);
+  }
+  require(experts.units() == 2 && !ledger.available({.cls = ClaimClass::Start}, {.bytes = kGiB}, 0,
+                                                   MemoryPressure::Normal),
+          "the store gave up its reserved slots");
+  fixture.governor->growToTargets(1, MemoryPressure::Warning);
+  require(experts.units() == 2, "the store borrowed under a host warning");
+  fixture.governor->growToTargets(2, MemoryPressure::Normal);
+  require(experts.units() == 4, "the store did not regrow into free room");
+}
+
 // A pool whose cap falls below what it holds, as the SSD cache's state staging's does while its tier takes no cache
 // write, gives the rest back at the next control pass, while a request's claim waits too; once its cap is back it
 // grows again as any pool does.
@@ -2792,6 +2829,7 @@ std::span<const test::TestCase> ledgerTests() {
       {"testCountsStopAtTheLack", testCountsStopAtTheLack},
       {"testAvailableCountsWhatLandsForAClaimThatCanWait", testAvailableCountsWhatLandsForAClaimThatCanWait},
       {"testGrowthRetakesFreeRoomBeyondLaneDemand", testGrowthRetakesFreeRoomBeyondLaneDemand},
+      {"testExpertsBorrowFreeSpillMemory", testExpertsBorrowFreeSpillMemory},
       {"testGrowthTakesIdleCacheAfterABurst", testGrowthTakesIdleCacheAfterABurst},
       {"testAPoolGivesBackWhatItHoldsAboveItsCap", testAPoolGivesBackWhatItHoldsAboveItsCap},
       {"testCriticalTakesTheMarginASettledSecondInTheOrder", testCriticalTakesTheMarginASettledSecondInTheOrder},

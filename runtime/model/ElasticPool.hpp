@@ -20,6 +20,9 @@ struct PoolState final {
                                        // units differ (the store's chunks); empty: each releaseUnitBytes
   uint64_t growUnitBytes = 0;     // what grow() takes next; 0 when the engine cannot grow it now (at its cap,
                                   // released, a pool that grows only as it is used)
+  // Above-floor units borrowed from another part of the plan grow only
+  // into free space. A start can reclaim them as well as a running lane.
+  bool borrowed = false;
   bool rebuildOnly = false;       // a unit it gives back costs only its rebuild once something uses it again: it
                                   // grows only as it is used (the vision arena, images' rows, an idle staging),
                                   // and what live requests hold is its floor; false for a pool the lanes in

@@ -24,6 +24,8 @@ struct StreamedMemoryInputs final {
   // lanes' state and KV: the weights that load, the reserves, the state
   // staging and the Neural Engine split.
   uint64_t fixedBytes = 0;
+  // Included in fixedBytes and reclaimable while vision is idle.
+  uint64_t visionBytes = 0;
   // The arenas of the model's geometry (model::plannedRuntimeMemory), which
   // its files give before it loads (model::plannedTargetGeometry), by what
   // streams, [experts][table]: a target whose routed experts stream runs its
@@ -71,14 +73,15 @@ struct StreamedMemoryInputs final {
 
 // The stores the plan streams the parts through, zero for a part that loads
 // whole or a model without it, and a spill-capable target's plan. The
-// routed experts' store takes expertBytes, its cap, starts at its floor and
-// gives back what memory needs down to it: expertFloorBytes, all of the
-// store where --expert-memory sizes it, or where that is zero
-// expertFloorShare of its slots (model::ExpertStoreOptions::floorBytes,
-// floorShare). The ledger grows it toward its cap
-// (MemoryGovernor::growToTargets).
+// routed experts' store reserves expertBytes. Its floor is expertFloorBytes
+// for a fixed size and expertFloorShare of the reserved slots otherwise.
+// The ledger grows it toward expertBytes + expertBorrowBytes as memory
+// allows (MemoryGovernor::growToTargets).
 struct StreamedMemoryPlan final {
   uint64_t expertBytes = 0;
+  // Extra slots an automatic store can borrow while vision and spill
+  // buffers are idle, up to 1/32 of the budget. Only expertBytes is reserved.
+  uint64_t expertBorrowBytes = 0;
   uint64_t expertFloorBytes = 0;
   double expertFloorShare = model::kExpertFloorShare;
   uint64_t tableBytes = 0;
@@ -89,10 +92,9 @@ struct StreamedMemoryPlan final {
   KvSpillPlan spill{};
 };
 
-// The share of its slots an automatic routed experts' store keeps as its
-// floor: all of them where the run's KV can spill, which gives memory back
-// instead while every chunk the store gives up costs expert reads from the
-// SSD until it regrows; otherwise model::kExpertFloorShare (0.85).
+// The share of the reservation an automatic store keeps as its floor.
+// Where KV can spill it keeps the full reservation. Any slots above
+// that floor borrow memory only until a request or the host needs it.
 [[nodiscard]] constexpr double expertFloorShare(bool spills) noexcept {
   return spills ? 1.0 : model::kExpertFloorShare;
 }
@@ -105,30 +107,13 @@ struct StreamedMemoryResult final {
   uint64_t requiredBytes = 0;
 };
 
-// Plans the stores of the parts that stream and a spill-capable target's
-// floors from one budget (docs/server.md, Memory and context). The floors
-// come first: the fixed bytes and the arenas, a lane's state and the KV
-// runway (minimumRequiredBytes), the stores at their smallest or at the
-// size --expert-memory or --ple-memory sets, and the spill floors
-// at the context spilling serves. Then the routed experts load whole where
-// that leaves KV its allowance, and otherwise stream through all that the
-// allowance and the PLE table's share leave; the table streams through what
-// the allowance leaves, up to its share, tableShareBytes, however much the
-// budget holds, and loads whole only where it is no larger than its share
-// and the rest holds it beside the allowance. The allowance is the KV of a
-// context in the fewest pages whose whole extents hold it, as one request's
-// capacity rounds them (kvCapacityPagesFor): a spill-capable target's first
-// 64K tokens, or --max-context where that is less; a dense target's
-// --max-context, or else its first 64K tokens too, so that its context never
-// shrinks as the budget grows. Nothing rests on the host: the stores, the
-// floors, what loads whole and the context follow the engine's limit alone.
-// The arenas are those of the parts that stream: where the plan with the
-// arenas of fewer parts streams more, it plans again with those. An
-// explicit size below all of a part replaces it: the part streams through a
-// store of exactly that size, charged among the floors, and the routed
-// experts' store keeps all of it as its floor. A size below the part's
-// smallest store, a hot cache target beyond what the floors leave, and
-// floors beyond the budget are refused.
+// Plan from the hard budget alone (docs/server.md, Memory and context).
+// Reserve fixed work, arenas, a lane, the KV runway, minimum or explicit
+// stores and spill floors. Preserve up to 64K resident tokens, or a dense
+// target's full requested context, rounding to KV extents. The PLE table
+// takes at most its share. Experts load whole if they fit beside it and
+// that context, otherwise the rest funds their store. Replan if streaming
+// changes the arenas. Refuse undersized stores or floors that cannot fit.
 [[nodiscard]] StreamedMemoryResult planStreamedMemory(const StreamedMemoryInputs &inputs);
 
 } // namespace splash::engine

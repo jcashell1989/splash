@@ -306,6 +306,10 @@ struct KernelCalibration final {
   // second, by GPU family and core count), which the laws take per core over `cores`; 0 for a device that reports
   // no core count.
   uint64_t memoryBytesPerSecond = 0;
+  // Single-simdgroup Q8_0 prefill. On a 16-core M5 Pro, 64 x 32
+  // instead of 128 x 64 took 4.16 vs 4.30 ms for 2048 rows of the
+  // 12352 x 2048 GDN projection and 0.36 vs 0.39 ms at 256 x 8192.
+  bool singleSimdgroupQ80 = false;
 
   [[nodiscard]] static KernelCalibration of(const DeviceCapabilities &device) noexcept;
 };
@@ -866,7 +870,7 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
             : cores >= kApple10LargeGpuCores ? kApple10LargeProjection
                                               : kApple10Projection,
             kApple10FloatTile, kApple10DenseTile, attention, moe, kApple10Draft, kApple10Gdn, kHyperNorm,
-            device.memoryBytesPerSecond};
+            device.memoryBytesPerSecond, pro && cores == kApple10ProGpuCores};
   return {cores, cores > kApple9ProGpuCores ? kApple9LargeProjection : kApple9Projection, kApple9FloatTile,
           kApple9DenseTile, attention, moe, kApple10Draft, kApple9Gdn, kHyperNorm, device.memoryBytesPerSecond};
 }

@@ -254,7 +254,7 @@ struct TakeRights final {
   CertainReuse certainReuse = CertainReuse::None;
   Reserves reserves = Reserves::None;
   bool dropCold = false;         // an immediate start may give up unreferenced temporary history
-  bool rebuiltPools = false;      // pool units that cost only their rebuild (PoolState::rebuildOnly)
+  bool rebuiltPools = false;      // rebuildable caches and borrowed expert chunks
   bool storeAboveFloor = false;   // the other pools' units above their floors
   bool passCommand = false;       // the command between passes its work supersedes
   uint64_t convertLane = 0;       // the request whose own lane may convert to Spill; 0: none

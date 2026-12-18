@@ -321,6 +321,25 @@ GGUF_DECODE_FUSED(8) GGUF_DECODE_FUSED(16) GGUF_DECODE_FUSED(32) GGUF_DECODE_FUS
   threadgroup half2 tl[F::Kind == QuantCodebook ? kQuantPairTableEntries : 1];                                     \
   quant_pair_table<F>(tl, simd_group * 32 + simd_lane, GGUF_PREFILL_THREADS);                                      \
   threadgroup half stage[kPrefillStages]
+
+// A single simdgroup walks a whole Q8_0 tile with one 32-input
+// group per column and step. It needs just a simdgroup barrier for
+// the stage. The weights, bf16 input and fp32 reduction order are
+// the same as the four-simdgroup kernel's.
+kernel void gguf_prefill_q80_a_sg(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS,
+                                  device bfloat *output [[buffer(10)]],
+                                  constant GgufPrefillSegmentsParams &p [[buffer(11)]], GGUF_PREFILL_THREAD) {
+  constexpr uint rows = GGUF_PREFILL_Q80_ROWS, columns = GGUF_PREFILL_Q80_COLUMNS, step = 32;
+  threadgroup half stage[2 * columns * step];
+  threadgroup half2 tl[1];
+  GGUF_SEGMENT_OF(group.y, p.cols, columns);
+  const ulong first = ulong(group.x) * rows;
+  gguf_prefill_tile<FmtQ80, rows, 1, columns, step>(input + first * p.input_size, w0, w1, meta,
+                                                    output + first * p.out_stride, p.input_size,
+                                                    local * columns, rows, stage, tl, simd_lane, simd_group,
+                                                    p.out_stride, p.offset[s]);
+}
+
 // The plain kernel takes up to three segments of its format (GgufPrefillSegmentsParams), so the segments of a fused
 // projection that share a format run as one dispatch, grid.y over their column tiles in segment order. A row tile's
 // input and output rows are offset past the first tile alone, as gguf_decode's row groups are (#807, #844): with the

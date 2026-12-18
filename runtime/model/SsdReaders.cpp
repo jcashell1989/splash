@@ -166,8 +166,11 @@ void SsdReaders::runNow(const std::shared_ptr<Batch> &batch) {
     // this batch ran is woken for it.
     const std::lock_guard lock(mutex_);
     std::erase(now_, batch);
-    running_->fetch_sub(1, std::memory_order_acq_rel);
-    background = !background_.empty();
+    // A load often just halted its read-ahead. Its batch can still
+    // be queued until the next reader visit, with no work to wake the
+    // whole pool for. Only the last foreground batch can resume it.
+    background = running_->fetch_sub(1, std::memory_order_acq_rel) == 1 &&
+                 std::ranges::any_of(background_, [](const auto &queued) { return !queued->exhausted(); });
   }
   if (background) wake_.notify_all();
 }

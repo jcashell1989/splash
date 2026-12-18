@@ -17,6 +17,7 @@
 #include "model/SpilledKvReads.hpp"
 #include "model/StepCosts.hpp"
 #include "model/VerifyBudget.hpp"
+#include "model/WeightImages.hpp"
 #include "model/WorkFormulas.hpp"
 
 #include "metal/CommandGraph.hpp"
@@ -285,6 +286,7 @@ QwenTargetPrefillBuffers targetBuffers(const TargetArena &target, uint32_t chunk
   const auto t = [&](TargetTensor tensor) { return target.get(tensor, chunk); };
   buffers.hidden = {t(TargetTensor::Hidden0), t(TargetTensor::Hidden1)};
   buffers.normalized = t(TargetTensor::Normalized);
+  buffers.layerScratch = t(TargetTensor::LayerScratch);
   buffers.gdnPacked = t(TargetTensor::GdnPacked);
   buffers.gdnQueries = t(TargetTensor::GdnQueries);
   buffers.gdnKeys = t(TargetTensor::GdnKeys);
@@ -564,6 +566,7 @@ struct Runtime::Impl {
   // and no refused start holds it. Injecting already encoded rows needs no
   // vision arena.
   std::shared_ptr<ops::ImageEncoder> vision;
+  std::optional<double> visionIdleSince;
   // Every image's rows while anything holds them, so that a placement of
   // the same image anywhere shares them. The entries of rows nothing holds
   // any more go when the next start with images adds its own (activate).
@@ -849,7 +852,10 @@ struct Runtime::Impl {
       throw std::invalid_argument(
           "model runtime resources do not match the loaded model");
     }
-    prefillArena = std::make_unique<PrefillArena>(backend, geometry, operators);
+    const auto *experts = model.expertStore();
+    prefillArena = std::make_unique<PrefillArena>(backend, geometry, operators,
+                                                   experts ? experts->decodeStagingBytes() : 0,
+                                                   alignUp(states.layout().cachedBytes()));
     decodeArena = std::make_unique<DecodeArena>(backend, geometry, operators);
     constexpr uint64_t tableBytes = uint64_t{kMaximumPageTableEntries} * sizeof(SplashKvPage);
     for (uint32_t lane = 0; lane < geometry.target.lanes; ++lane) {
@@ -922,8 +928,10 @@ struct Runtime::Impl {
     forgetStepCosts = std::move(value.forgetStepCosts);
     if (states.stagingState().currentBytes)
       pools.push_back(&stateStagingPool);
+    // When KV spills, every chunk above the reserved store borrows
+    // from the spill floor or the deferred vision image.
     if (ExpertStore *store = model.expertStore())
-      pools.push_back(&expertPool.emplace(*store));
+      pools.push_back(&expertPool.emplace(*store, blockCache != nullptr));
     if (blockCache) {
       pools.push_back(&hotBlocksPool.emplace(*blockCache));
       pools.push_back(&stagingPool);
@@ -1220,8 +1228,17 @@ struct Runtime::Impl {
   // counts the rows it shares as reuses, each once.
   StateAdmission activate(const ModelRequest &request, uint32_t stateLane,
                           std::vector<ImageState> &images) {
+    ExpertStore *experts = model.expertStore();
+    const uint64_t prefillBytes = targetModel->deferredPrefillBytes() + prefillArena->deferredBytes() +
+                                  (experts ? experts->deferredStagingBytes() : 0);
+    const auto restorePrefill = [&] {
+      if (!prefillBytes) return;
+      if (experts) experts->restoreStaging();
+      targetModel->restorePrefill();
+      prefillArena->restore(backend, geometry);
+    };
     if (request.images.empty())
-      return laneAdmission(stateLane, states.tryActivateLane(stateLane, request.id));
+      return laneAdmission(stateLane, states.tryActivateLane(stateLane, request.id, prefillBytes, restorePrefill));
     // The engine rejects image requests at submission when there is no vision.
     if (!model.descriptor.hasVision())
       throw std::logic_error("image request reached a model without vision");
@@ -1258,6 +1275,9 @@ struct Runtime::Impl {
         encodePatches = std::max(encodePatches, span.gridHeight * span.gridWidth);
       staged.push_back({span, std::move(rows)});
     }
+    // The plan already reserves vision weights. Only the allocation
+    // admission needs to add their bytes back on the first actual encode.
+    const uint64_t weightBytes = encodePatches && model.images ? model.images->deferredBytes() : 0;
     const uint64_t encoderBytes =
         encodePatches && !(vision && vision->maximumPatches() >= encodePatches)
             ? ops::ImageEncoder::scratchBytes(model.vision.tensors.layout, encodePatches)
@@ -1265,6 +1285,8 @@ struct Runtime::Impl {
     std::shared_ptr<ops::ImageEncoder> encoder;
     const uint8_t *pixels = request.imagePixels.data();
     const auto allocate = [&] {
+      restorePrefill();
+      if (weightBytes) model.images->restoreDeferred();
       if (encoderBytes) {
         encoder = ops::ImageEncoder::make(backend, model.vision.tensors, encodePatches);
       }
@@ -1282,8 +1304,8 @@ struct Runtime::Impl {
         pixels += span.carriedPixelBytes(model.descriptor.vision.patchSize);
       }
     };
-    StateAdmission admission = laneAdmission(
-        stateLane, states.tryActivateLane(stateLane, request.id, encoderBytes + bytes, allocate));
+    const uint64_t extra = prefillBytes + weightBytes + encoderBytes + bytes;
+    StateAdmission admission = laneAdmission(stateLane, states.tryActivateLane(stateLane, request.id, extra, allocate));
     if (!admission.granted()) {
       admission.held = std::make_shared<const Matched>(
           Matched{std::move(shared), encodePatches && !encoderBytes ? vision : nullptr});
@@ -1291,6 +1313,7 @@ struct Runtime::Impl {
     }
     if (encoder)
       vision = std::move(encoder);
+    if (encodePatches) visionIdleSince.reset();
     counters.imageEmbeddingReuses += shared.size();
     images = std::move(staged);
     return admission;
@@ -2229,7 +2252,8 @@ struct Runtime::Impl {
   // running them (Runtime::warmupPrefill).
   void prepareInsideCapture(uint32_t lane) const {
     CommandGraph graph;
-    targetModel->addInsideCapture(graph, states.current(lane).auxiliary, states.next(lane).auxiliary);
+    targetModel->addInsideCapture(graph, states.current(lane).auxiliary, states.next(lane).auxiliary,
+                                   prefillArena->target().get(TargetTensor::LayerScratch, 0));
     states.addCodecPreparation(graph, lane);
     if (!graph.dispatches().empty()) backend.preparePipelines(graph.dispatches());
   }
@@ -2507,6 +2531,8 @@ struct Runtime::Impl {
                                     QwenPrefillLayers layers) {
     const bool begins = !layers.first, ends = layers.end == geometry.target.layers;
     const std::vector<PrefillChunk> chunks = preparePrefill(items, entries);
+    if (auto *experts = model.expertStore(); begins && experts && !chunks.empty())
+      experts->readFirstBlockAhead(chunks.front().rows);
     const uint32_t lanes = static_cast<uint32_t>(items.size());
     // Each lane's parts, (chunk, sequence) in order.
     std::array<std::vector<std::pair<uint32_t, uint32_t>>, kLaneCount> parts;
@@ -3932,6 +3958,39 @@ Runtime::~Runtime() = default;
 
 void Runtime::checkHealth() { impl_->backend.checkHealth(); }
 
+void Runtime::releaseIdleMemory(double nowMilliseconds) {
+  auto &s = *impl_;
+  // A partial prompt keeps its streams across passes. Decode, saved
+  // replies and prefix states use other buffers. A suspended request
+  // replays only after activate() has restored the prefill allocation.
+  const auto prefilling = [](const auto &pair) { return pair.second.resident && !pair.second.promptComplete; };
+  if ((s.geometry.streamedExperts || s.geometry.spilledKv) && !s.backend.commandInFlight() &&
+      std::ranges::none_of(s.requests, prefilling)) {
+    s.targetModel->deferPrefill();
+    const auto lanes = std::ranges::count_if(s.requests, [](const auto &pair) { return pair.second.resident; });
+    if (auto *experts = s.model.expertStore()) {
+      if (!lanes) experts->deferStaging();
+      else if (lanes == 1 && !experts->deferredStagingBytes() && s.prefillArena->decodeStaging())
+        experts->deferStaging(s.prefillArena->decodeStaging());
+    }
+    s.prefillArena->defer(s.backend, lanes != 0);
+  }
+  const auto &images = s.model.images;
+  if (!images || !images->canDefer() || s.model.vision.files.empty()) return;
+  // A pending start can pin the encoder across a resource retry. An
+  // encode in flight still owns unencoded rows until its ticket completes.
+  if (s.vision.use_count() > 1 || !s.visionIdle()) {
+    s.visionIdleSince.reset();
+    return;
+  }
+  if (!s.visionIdleSince) s.visionIdleSince = nowMilliseconds;
+  constexpr double keepMilliseconds = 10'000;
+  if (nowMilliseconds - *s.visionIdleSince < keepMilliseconds) return;
+  s.vision.reset();
+  images->deferLast(s.model.vision.files.back().relativePath);
+  s.visionIdleSince.reset();
+}
+
 void Runtime::beginColdRequest(const ModelRequest &request,
                                uint32_t stateLane) {
   if (const StateAdmission admission = beginAt(request, stateLane); !admission.granted()) {
@@ -4968,11 +5027,9 @@ WarmupStepResult Runtime::warmupPrefill(uint32_t rows) {
     // So each prefill warmup also creates the pipelines of its chunk after the
     // longest history.
     impl_->prepareLongestPrefill(impl_->request(id), rows);
-    // No warmup encodes an image, as a prompt with one does: a model's first
-    // image created its tower's pipelines while serving. So each prefill
-    // warmup of a model with vision also creates, encoding none, those an
-    // image of any size encodes with.
-    if (impl_->model.descriptor.hasVision())
+    // A streamed model prepared the pipelines before deferring its tower.
+    // Other models prepare them here, without encoding an image.
+    if (impl_->model.descriptor.hasVision() && !(impl_->model.images && impl_->model.images->deferredBytes()))
       ops::ImageEncoder::preparePipelines(impl_->backend, impl_->model.vision.tensors);
     end(id);
   } catch (...) {

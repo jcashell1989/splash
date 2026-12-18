@@ -213,7 +213,7 @@ void writeStreamedExperts(json::Writer &w, const std::optional<model::ExpertStor
         .field("shrinks", experts->shrinks)
         .field("regrows", experts->regrows)
         .field("arena_bytes", experts->arenaBytes)
-        .field("staging_bytes", experts->stagingBytes)
+        .field("staging_bytes", experts->stagingBytes - experts->deferredStagingBytes)
         .field("slots", experts->slots)
         .field("experts", experts->experts)
         .field("resident", experts->resident);

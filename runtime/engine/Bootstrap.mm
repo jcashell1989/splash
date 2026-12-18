@@ -472,6 +472,9 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
 
   std::unique_ptr<model::RuntimeModel> modelRuntime;
   try {
+    // Prepare vision pipelines while the validated tower is resident,
+    // then release its backing before allocating the inference arenas.
+    resources->deferVisionWeights();
     // The plan's fixed bytes already proved the arenas' sum fits.
     const auto &budget = resources->memoryPlan().breakdown();
     // Admission reports a refusal by its failure alone. One raised while the

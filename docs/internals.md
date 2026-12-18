@@ -416,6 +416,71 @@ refuses a model whose images, with the pipeline and runtime reserves, one
 lane's state, the KV runway and any disk tier state staging, exceed the hard
 budget, so a model that can never fit is not loaded.
 
+A model that streams experts prepares the encoder pipelines and releases
+its validated vision weight image before allocating the prefill and
+decode arenas. The budget still reserves the tower once. The first
+request that needs an encode takes its memory back with the lane and
+runs the original writer, including its source checks, before binding the
+encoder. Text requests and images covered by a restored prefix leave it
+deferred, even across a whole-model idle release. Once ten seconds have
+passed without an encode, the control pass between commands gives the
+tower and encoder scratch back. Pending encodes keep them pinned. The
+embedding cache remains available for repeated images.
+
+On a target with streamed experts or spilled KV, the control pass also
+checks which prompt buffers are still in use (`Runtime::releaseIdleMemory`).
+An unfinished resident prompt holds its rows across commands. Once the
+last such prompt finishes, Qwen4 can return its private prefill scratch,
+and the shared arena can return its prompt buffers. The transient
+workspace and rotary frequency tables stay allocated through decode.
+One lane can borrow the start of the workspace for SSD reads while
+two reply captures fit at the end, clear of the frequency tables.
+Where that needs some carried rows as well, the arena retains them only
+when the exchange saves memory. Wider steps can stage several rounds.
+The expert store drains outstanding reads before switching buffers.
+An automatic store at its cap can lend full staging to the slot cache
+when reads use the workspace. For a format with one floor chunk and
+one aligned elastic chunk, the constructor can map one more chunk of
+that stride into staging. The extra slots must fit there and within
+the format's expert count. Only the live chunks appear in the address
+table. Staging stays a single allocation even if several formats use it.
+
+The next prompt takes staging back before writing to the arena. With
+no resident lane both allocations go back. In either case compaction
+moves the experts that fit to dedicated chunks. Pressure can also
+take back the whole loan in one unit before any dedicated chunk.
+The pool excludes lent staging from its live floor. When staging is
+absent, the pool deducts it from the live floor, cap and current
+bytes. Sources with persistent trellis metadata keep staging until a
+full release. Lane admission accounts for missing allocations and
+restores the tables and zeroed counters before the next use, including
+a suspended request's replay.
+
+The arena layout follows the last reader of each buffer
+(`RuntimeArenas`, `Qwen4Steps`). The draft selector consumes its logits
+before the target layers run, and the target head writes its logits
+afterwards. Both use the target's transient storage. Qwen4 also shares
+this storage between the hyper-connection mixes, the PLE gate and block
+selection. The gate can overwrite the gathered embedding rows once both
+projections have read them. Prefill captures convolution history before
+the next mix, while verification keeps its history until commit or fold.
+The block lists survive until attention reads them.
+
+Each Qwen4 prompt chunk keeps its feed-forward output in the space used
+by its initial embeddings. The next mix can combine that branch with
+the streams across a command boundary. A PLE layer, loop adapter or draft
+capture that reads the streams first still gets a separate combine.
+For the 2048-wide loaded normalization kernel, each thread holds eight
+normalized values and finishes one injection dot product at a time.
+The order of products within each dot stays the same.
+
+`BlockIndexer::addSelect` fits more score rows in each batch for shorter
+histories. It rounds the stride to whole score tiles and leaves the
+selection bitmaps at their original stride. The sparse attention kernel
+builds the causal mask a block at a time. For a verification tree it
+keeps the prefix before the anchor and intersects the rest with the
+row's ancestors, including when the anchor falls inside a block.
+
 When the idle release passes without a request, the memory control between
 commands has the engine release the images' memory (`Engine::releaseIdleWeights`,
 `WeightResidency`, `WeightImages::release`): their buffers are freed, the
@@ -1151,6 +1216,13 @@ the storage rows also follow): every tile runs a fused projection's segments at 
 each as its own projection would (gguf-projection), so each tensor's columns are the bits of its
 own plan, in one dispatch where the tile fuses them.
 
+For plain Q8_0 projections on a 16-core Apple10 Pro, the BF16 prefill
+path uses one SIMD group per 64-row by 32-column tile
+(`gguf_prefill_q80_a_sg`) when the rows fill the tiles exactly. The
+kernel reads the same Q8_0 planes and writes the same BF16 values at
+each segment's offset. Partial tiles, fused epilogues and FP32 output
+keep their usual paths.
+
 Apple10's staged tile splits K across threadgroups, and runs a gate/up pair in one pass or two,
 by one wave law (`WaveLaw`, `runtime/ops/KernelSelection.cpp`), for decode steps and short
 prefill chunks alike: it takes the split (of at most eight partitions keeping 512 inputs each)
@@ -1259,6 +1331,19 @@ copy of its routed rows fewer an application (on the 32-core M5 Max, Inkling-2-M
 of 16 rows takes 1.2% less GPU time, 0.3% at one row). Merging the selection into the grouping's
 dispatch instead did not pay there: a dependent dispatch costs about 1.4 µs in a command, less than
 the merged kernel's added work.
+
+For a softmax with at most 32 selected experts, each SIMD lane can keep
+one winner and its unnormalized weight in registers. The lanes accumulate
+the denominator in rank order and write their own normalized weights
+(`moe_route_select_f32`). Wider selections and sigmoid routing keep
+the shared-memory path. The tie break and the route order are unchanged.
+
+For separate gate/up and down passes, the target arena lets the down
+projection replace the gathered input rows. On a streamed block the
+resident and loaded passes write disjoint sets of live rows. Chained
+passes can still be reading those rows, and trellis experts use them
+for rotation, so those plans keep separate buffers.
+
 The expert passes launch the live tiles alone: the grouping kernel writes each
 pass's grid with the tile count, and the pass reads it as an indirect dispatch
 (`ComputeDispatch::indirectThreadgroups`). They find a routed expert through the block's slot table
@@ -2529,13 +2614,14 @@ take is skipped, not a stop:
 4. Cached units that need a write: the state the idle staging buffer writes,
    whose RAM frees at once, for any claim; what frees only once its write
    lands, for a claim that can wait.
-5. The command between its passes; then the Spill lanes' pages whose
+5. Expert chunks borrowed from spill or vision memory, then the command
+   between its passes, then the Spill lanes' pages whose
    copies landed, released to the index form, each costing its lane the
    reads of the blocks it releases, the lowest-ranked lane first, and for a
    claim that waits those whose copies land
    ([releases](#memory-rules)); then the claimant's own conversion to Spill.
-6. Pool units above their floors: the expert store's chunks, top chunk first,
-   and the hot block cache's extents while a lane reads above its floor.
+6. Reserved expert chunks above the floor, top chunk first, and the hot
+   block cache's extents while a lane reads above its floor.
 7. Units another request uses.
 8. The pooled state buffers the next lane starts from, whose start then
    allocates them again, for in-service KV that can wait: the memory plan
@@ -2677,16 +2763,62 @@ capacity takes; `--max-context` replaces it where set, a spill-capable
 target's up to 64K. A larger budget therefore never serves a shorter context
 ([memory and context](server.md#memory-and-context)).
 
+**Predicting reads** (`ExpertStore::Impl::predictedExperts`). For a
+single round, the next block's router estimates the experts the readers
+can fetch early. Qwen4 decode runs the next FFN's mix on the current
+streams, writing to the branch the preceding mix has just consumed. This
+leaves both the actual routing input and the current injection weights
+intact. Other steps predict from the current input.
+
+For softmax decode, score each absent expert by its weight divided
+by the last winner's weight on that row. Cap that ratio at 16 and
+raise it to the eighth power to favor a clear winner over several
+close calls. Other routes use their weights directly.
+
+Sum over rows and multiply decode scores by the fraction of guesses
+that needed a read. Start with one hit in three guesses and halve the
+counts at 48 observations. Skip reads below half the initial hit rate.
+For softmax decode also skip a score below one third, the initial score
+of a single last-place winner. When the next block runs, update the
+estimates for every guess, including those skipped or still waiting.
+
+The SSD reads use up to four workers for predictions and twelve for a
+long prompt's whole block. When foreground reads finish, the last batch
+wakes waiting workers only if another batch still has unclaimed pieces.
+A halted batch can remain in the queue without having work to give out.
+
+**Expert reuse** (`ExpertStore::Impl::route`). All experts of a load
+that are already resident are pinned before the load claims slots for
+its misses. At capacity, decode samples up to 512 consecutive slots
+from a moving cursor. Reuse decays by half in 128 passes over the blocks.
+Each doubling of the recent count plus one is worth five more passes.
+A decode hit gets a quarter pass less credit per pass since the previous
+hit, up to eight passes less. A block due later in the pass gets up to
+four passes less credit.
+A short prompt considers up to 256 slots, choosing the most distant
+block first. Once the prompt routes more times than a block has experts,
+each expert's count is weighted by its share of routes, up to a full
+hit at four times the uniform mean. A long scan (at least three routes
+per expert on average) starts fresh counts for the experts it touches
+and uses `SlotRecycler`'s scan order. The recycler also selects a victim
+if the sample was entirely pinned. Replacing a freed frequent slot with
+a recent entry can put the recent list and its eviction history over
+their joint capacity. In that case the recycler drops the oldest entry
+from the history. No prediction can change the experts
+a row runs, their weights or the order of its sum.
+
 **Store floor and regrowth** (`expertFloorShare` in
 `runtime/engine/StreamedMemoryPlan.hpp`, `MemoryLedger::grow`). The expert
-store's floor is the whole store where the run can spill (a block-sparse
-target with an SSD cache that takes writes), else 0.85 of its slots;
-`--expert-memory` sets it exactly. The stores are sized before the start
-knows whether the run spills; a store above its smallest size laid out for a
-spill the final plan does not make loads again at 0.85, while one at its
-smallest size is all its floor at either share (`keepsFloor` in
-`runtime/engine/RuntimeResources.mm`). No claim takes the store below its
-floor.
+store's floor covers its reservation where the run can spill, otherwise
+0.85 of the reserved slots. An explicit `--expert-memory` size sets both
+floor and cap. An automatic store can borrow the spill floor less the table
+and Index runway bytes (`KvSpillPlan::heldBytes`), plus the deferred vision
+image. The combined loan is capped at 1/32 of the hard budget (512 MiB
+at 16 GiB), leaving most of a long window's reserve unwired for shorter
+requests. These extra chunks grow only into free space after lane demand.
+Claims that can take rebuilt pools can reclaim them before forcing active KV
+to spill. If the SSD tier fails to open, the engine removes the loan and
+recomputes the floor before serving. No claim takes the store below its floor.
 After the host's pass a pool grows one unit, an elastic store chunk of about
 1 GiB, once 30 s have passed since its last try and since a request's claim went
 unmet or took a pool unit above a floor, the pass command, a release, a
@@ -3095,17 +3227,15 @@ rows, against 4.0K at twice the limit.
 
 ### Expert store and regrowth
 
-A run that can spill gets memory back from its KV instead, while each chunk
-the store gives up costs expert reads from the SSD for the rest of the run:
-hence its floor ([above](#memory-rules)). The store starts at its floor,
-whatever the host holds; before the engine is ready the ledger grows it into
-the room the host leaves by the host's rule for growth
-(`MemoryGovernor::growToTargets`), its cap the limit's, and the chunks above
-what it grew stay in the plan, so the context does not move.
+The store starts at its floor. Before Ready the ledger grows it into
+the room the host leaves (`MemoryGovernor::growToTargets`). A run that
+can spill may use extra chunks while spill or vision memory is idle
+([above](#memory-rules)). These chunks never displace cached prefixes or
+cause writes to fund growth.
 
 Regrowth waits for a quiet period because a chunk regrown sooner would go back
 to the next claim, and each cycle costs its refill and compaction; on 35B such
-retakes came 1-29 s apart. A try that falls short asks a temporary SSD cache
+retakes came 1-29 s apart. A reserved chunk that falls short asks the SSD cache
 to copy ahead what it lacked ([disk tier](#disk-tier)), so that a later try
 finds that cache free to go. A store a burst shrank so comes back a chunk per
 30 s once requests stop going short, even when the burst's KV, cached, fills

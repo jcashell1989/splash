@@ -1078,6 +1078,21 @@ void prefill(MetalBackend &backend, const Linear &linear, uint32_t K, const std:
           fail(name + ": the narrow tile's rows differ from the 64-column tile's");
       }
     }
+    if (epilogue == LinearEpilogue::None &&
+        std::ranges::any_of(parts, [](const Tensor *t) { return t->format == Q80; })) {
+      DeviceCapabilities pro;
+      pro.appleGpuFamily = 10;
+      pro.gpuCoreCount = 16;
+      const Linear single(pro, Int8Activations::Off, StepKind::Prefill);
+      for (const uint32_t count : {128u, 129u}) {
+        const LinearPlan plan = Linear::plan(workload(count), kTiles, FloatOutput::BFloat16);
+        const Outcome result = run(backend, single, plan, p, nullptr, storageRows(x, K, count, plan.storageRows()),
+                                   aux, kPoisonNaN, covered, label);
+        const bool used = std::ranges::find(result.pipelines, "gguf_prefill_q80_a_sg") != result.pipelines.end();
+        if (used != (count == 128) || !sameRows(result.output, 0, tileOutput, 0, count, columns))
+          fail(label + ": Q8_0 single-simdgroup dispatch or output differs");
+      }
+    }
     for (const uint32_t rows : {8u, 16u, 24u, 32u, 33u, 40u, 48u, 57u, 64u, 65u, 96u, 97u, 128u})
       for (const uint32_t splits : {1u, splitChunk, 8u}) {
         if (splits == 8 && (rows <= 32 || (K / 32) % 8))

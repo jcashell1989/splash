@@ -1045,7 +1045,8 @@ void qsaPrefillStep(MetalBackend &backend, CommandGraph &graph, QsaLane &lane, u
 // A QSA case: `lanes` lanes, lane l with a context of tokens + 61 l tokens,
 // whose last `rows` are a prompt sequence's rows, which attend sparsely past
 // `top` complete blocks; one projection of every lane's rows, then each
-// sequence's pool and selection, its rows scored 8 at a time. Earlier steps
+// sequence's pool and selection, with 8 rows of score scratch, wider
+// than needed when padding is given. Earlier steps
 // pooled the tokens before them in prefill steps of `chunk` rows. The first
 // `tied` blocks of each lane's tokens have one raw key, zero on the rotated
 // dimensions, so that their pooled keys and every row's scores of them are
@@ -1060,6 +1061,7 @@ struct QsaCase final {
   uint32_t lanes;
   uint32_t chunk;
   bool yarn = false;
+  uint32_t padding = 0;
 };
 
 void qsaTest(MetalBackend &backend, QsaCase c) {
@@ -1084,7 +1086,7 @@ void qsaTest(MetalBackend &backend, QsaCase c) {
       for (uint32_t d = 0; d < D; ++d) x.raw[uint64_t{t} * D + d] = d < 64 ? 0.0f : tiedKey[d];
     for (MetalBuffer &pending : x.pending) pending = upload(backend, std::vector<uint16_t>(kQsaPendingBytes / 2, 0));
   }
-  const uint32_t words = (mostTokens / 4 + 2 + 31) / 32, stride = words * 32;
+  const uint32_t words = (mostTokens / 4 + 2 + 31) / 32, stride = words * 32 + c.padding;
   // Extents of at most the pages an entry indexes, back to back, each
   // holding the layer's index past a region of other bytes: the pooled keys
   // of its pages. Each lane's index table holds its pages' entries.
@@ -2288,8 +2290,34 @@ void qsaScratchCoversWindow(MetalBackend &backend) {
     const auto covers = [&](std::string_view family, const model::Qwen4ExpWeights &targetWeights,
                             const model::QwenTargetGeometry &geometry, uint32_t window, uint64_t &nativeScores) {
       const model::Qwen4Steps steps(targetWeights, geometry, backend, 1);
-      const model::Qwen4Scratch prefill = steps.prefillScratch(0), verify = steps.verifyScratch(geometry.stepRows());
+      const auto bytes = model::Qwen4Steps::scratchBytes(geometry, 0, 1, false);
+      const MetalBuffer prefillLayer = scratch(backend, bytes.prefillLayer);
+      const MetalBuffer decodeLayer = scratch(backend, bytes.decodeLayer);
+      const auto prefill = steps.prefillScratch(0, prefillLayer);
+      const auto verify = steps.verifyScratch(geometry.stepRows(), decodeLayer);
       const uint64_t scores = uint64_t{prefill.scoreRows} * prefill.scoreStride;
+      const auto separate = [](const MetalBuffer &a, const MetalBuffer &b) {
+        const auto first = reinterpret_cast<uintptr_t>(a.contents()), second = reinterpret_cast<uintptr_t>(b.contents());
+        return first + a.sizeBytes() <= second || second + b.sizeBytes() <= first;
+      };
+      for (const auto *s : {&prefill, &verify}) {
+        check(!separate(s->gate, s->indexerQuery) && separate(s->qsaScores, s->qsaMask) &&
+                  !separate(s->normalized, s->pleRows) && separate(s->normalized, s->gate) &&
+                  separate(s->pleRows, s->gate) && separate(s->pleValue, s->gate) &&
+                  separate(s->pleRows, s->pleValue) && !separate(s->pleRows, s->pleGated) &&
+                  separate(s->gate, s->pleGated) && separate(s->pleValue, s->pleGated) &&
+                  separate(s->gate, s->pleConvolution) && separate(s->pleValue, s->pleConvolution) &&
+                  separate(s->pleGated, s->pleConvolution) && separate(s->qsaKeys, s->pleGated),
+              "PLE reuses the gathered rows after projecting disjoint keys and values");
+      }
+      for (const auto &[step, layer] : {std::pair{prefill, prefillLayer}, std::pair{verify, decodeLayer}})
+        check(!separate(step.gate, layer) && !separate(step.qsaScores, layer) &&
+                  separate(step.qsaLists, layer) && separate(step.qsaListCounts, layer) &&
+                  separate(step.qsaKeys, layer) &&
+                  separate(step.streams, layer) && separate(step.zeros, layer) && separate(step.normCounters, layer),
+              "the layer workspace preserves the lists for attention and the step's history");
+      check(!separate(prefill.pleConvolution, prefillLayer) && separate(verify.pleConvolution, decodeLayer),
+            "only verify keeps PLE convolution inputs through the last layer");
       if (!nativeScores) nativeScores = scores;
       const std::string name = std::string(family) + "'s " + std::to_string(window) + "-token window";
       check(geometry.contextTokens() == window && selects(prefill, kChunk, {window - kChunk}) &&
@@ -2313,8 +2341,9 @@ void qsaScratchCoversWindow(MetalBackend &backend) {
     covers(model::kQwen4_35BLayout.family, qwen4Weights, qwen4, model::kQwen4_35BLayout.nativeContextTokens,
            qwen4Scores);
     const model::Qwen4Steps steps(weights, native, backend, 1);
-    check(!selects(steps.prefillScratch(0), kChunk, {1'010'000 - kChunk}) &&
-              !lists(steps.prefillScratch(0), kChunk, {1'010'000 - kChunk}),
+    const auto bytes = model::Qwen4Steps::scratchBytes(native, 0, 1, false);
+    const auto prefill = steps.prefillScratch(0, scratch(backend, bytes.prefillLayer));
+    check(!selects(prefill, kChunk, {1'010'000 - kChunk}) && !lists(prefill, kChunk, {1'010'000 - kChunk}),
           "QSA scratch of the native window refuses the rows of YaRN's");
   }
   // A step of five lanes, 80 rows, past one decode tile: every per-row
@@ -2322,10 +2351,26 @@ void qsaScratchCoversWindow(MetalBackend &backend) {
   // groups of 48 (model::decodeStorageRows).
   model::QwenTargetGeometry five(model::Qwen4ExpLayout{}, captured);
   five.lanes = 5;
-  const model::Qwen4Steps fiveSteps(weights, five, backend, 1);
+  model::Qwen4Steps fiveSteps(weights, five, backend, 1);
   const model::Qwen4Scratch fiveScratch = fiveSteps.verifyScratch(96);
   check(fiveScratch.streams.sizeBytes() >= uint64_t{96} * five.streamWidth() * sizeof(float),
         "a five-lane step's Flash-Next scratch holds the 96 rows its plans store");
+  const auto before = fiveSteps.allocatedBytes();
+  const auto prefill = fiveSteps.prefillScratch(0);
+  for (const auto &buffer : {prefill.zeros, prefill.normCounters})
+    std::memset(buffer.contents(), 0xff, buffer.sizeBytes());
+  fiveSteps.deferPrefill();
+  check(fiveSteps.deferredPrefillBytes() == before.prefill && !fiveSteps.allocatedBytes().prefill &&
+            fiveSteps.allocatedBytes().decode == before.decode && fiveScratch.streams.contents(),
+        "releasing prefill memory leaves a verify step's buffers intact");
+  fiveSteps.restorePrefill();
+  check(!fiveSteps.deferredPrefillBytes() && fiveSteps.allocatedBytes().prefill == before.prefill,
+        "restoring a target's prefill allocation accounts for every byte");
+  const auto restored = fiveSteps.prefillScratch(0);
+  for (const auto &buffer : {restored.zeros, restored.normCounters}) {
+    const auto bytes = std::span(static_cast<const uint8_t *>(buffer.contents()), buffer.sizeBytes());
+    check(std::ranges::all_of(bytes, [](uint8_t byte) { return !byte; }), "a restored prefill starts with fresh zeros");
+  }
 }
 
 // A verify step whose rows complete a block and whose lane accepts fewer of
@@ -2929,6 +2974,9 @@ int main(int argc, const char *argv[]) {
         plePackedLanes(backend);
         plePackedCommit(backend);
         qsaTest(backend, {150, 20, 16, 0, 1, 7});
+        // Pack a short history in a wider window. The first batch spans
+        // multiple tiles, the second ends inside a tile.
+        qsaTest(backend, {150, 37, 16, 0, 1, 7, false, 128});
         // A threshold inside a run of equal scores: fewer other blocks than
         // the budget.
         qsaTest(backend, {4100, 20, 600, 700, 1, 2048});

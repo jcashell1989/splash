@@ -119,7 +119,7 @@ struct ModelMemoryFootprint final {
   // as long as it runs, so the plan and the governor charge it like the
   // weights it stands in for. Zero without one.
   uint64_t streamedTableBytes = 0;
-  // The expert store's chunks above its floor, which it starts without and
+  // The expert store's reserved chunks above its floor, which it starts without and
   // the ledger grows into as the host allows (StreamedMemoryPlan). No memory
   // at the start, but fixed in the plan, so that the context and the KV it
   // holds rest on the engine's limit alone.

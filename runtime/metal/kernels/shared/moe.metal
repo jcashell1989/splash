@@ -96,6 +96,11 @@ moe_route_selection(device const float *scores, device const float *bias, device
   float lane_scores[ExpertsPerLane];
   for (uint slot = 0; slot < ExpertsPerLane; ++slot)
     lane_scores[slot] = row_scores[simd_lane + 32 * slot];
+  // One lane per softmax winner. Sum the same masses in rank order
+  // while selecting, avoiding a trip through threadgroup memory.
+  const bool compact = Router == MoeRouter::Softmax && moe_route_top_k(params) <= 32;
+  float maximum = 0.0f, total = 0.0f, own = 0.0f;
+  uint chosen = 0;
   for (uint rank = 0; rank < moe_route_top_k(params); ++rank) {
     float best = -numeric_limits<float>::infinity();
     uint best_slot = 0;
@@ -109,13 +114,29 @@ moe_route_selection(device const float *scores, device const float *bias, device
     const uint candidate =
         best == row_best ? simd_lane + 32 * best_slot : 0xFFFFFFFFu;
     const uint winner = simd_min(candidate);
-    if (candidate == winner)
-      lane_scores[best_slot] = -numeric_limits<float>::infinity();
-    if (simd_lane == 0) {
+    for (uint slot = 0; slot < ExpertsPerLane; ++slot)
+      if (simd_lane + 32 * slot == winner)
+        lane_scores[slot] = -numeric_limits<float>::infinity();
+    if (compact) {
+      if (!rank) maximum = row_best;
+      const float mass = fast::exp2((row_best - maximum) * 1.44269504089f);
+      total += mass;
+      if (rank == simd_lane) {
+        chosen = winner;
+        own = mass;
+      }
+    } else if (simd_lane == 0) {
       // A biased selection's winner's sigmoid weighs it; its bias only ranked it.
       ordered[rank] = Biased ? splash_sigmoid(row_logits[winner]) : row_best;
       selected[row_routes + rank] = winner;
     }
+  }
+  if (compact) {
+    if (simd_lane < moe_route_top_k(params)) {
+      selected[row_routes + simd_lane] = chosen;
+      routing_weights[row_routes + simd_lane] = own / total;
+    }
+    return;
   }
   simdgroup_barrier(mem_flags::mem_threadgroup);
   for (uint rank = simd_lane; rank < moe_route_top_k(params); rank += 32) {

@@ -328,15 +328,17 @@ bool longChunk(const MoeShape &shape, uint32_t rows) {
 // The host steps of a load of `rows` rows, a round each: the staging places
 // the experts of a block a decode cycle's rows may route, and at least two; a
 // load of at most a cycle's rows, which they hold, stages them all in one
-// round, any other load half of them a round. A long chunk's load whose next
+// round, as does a single prompt chunk before the long scan when the
+// staging holds a whole block. Other loads stage half. A long chunk whose next
 // block streams (`nextStreams`) reads it ahead in one step more.
-uint32_t loadSteps(const MoeShape &shape, uint32_t rows, bool nextStreams) {
+uint32_t loadSteps(const MoeShape &shape, uint32_t rows, bool nextStreams, bool prefill = false) {
   // The store's (ExpertStore.cpp's kCycleRows), fewer than four 16-row lanes'.
   constexpr uint32_t cycleRows = 32;
   const uint64_t places =
       std::max<uint64_t>(2, std::min<uint64_t>(shape.experts, uint64_t{cycleRows} * shape.expertsPerToken));
   const uint64_t routable = std::min<uint64_t>(shape.experts, uint64_t{rows} * shape.expertsPerToken);
-  const uint64_t perRound = rows <= cycleRows ? places : places / 2;
+  const bool oneRound = rows <= cycleRows || (prefill && places == shape.experts && !longChunk(shape, rows));
+  const uint64_t perRound = oneRound ? places : places / 2;
   return static_cast<uint32_t>((routable + perRound - 1) / perRound) + (longChunk(shape, rows) && nextStreams);
 }
 
@@ -449,20 +451,32 @@ int streamedExperts(MetalBackend &backend, const MoeShape &shape, const std::fil
     // than their step, and prefill chunks of fresh rows, the two blocks
     // taking turns, so each block's load evicts the other's experts; the long
     // chunks' first blocks read the second's ahead, and the first blocks of
-    // steps of at most a cycle's rows (9 and 27) predict it. A decode step's
-    // blocks read the same rows, so the first block (the first layer)
-    // predicts the second's routes exactly (both have the same router) and
-    // reads them ahead.
+    // shorter steps predict it. At 256 experts and top 8, 95 and 96
+    // prompt rows straddle the single-round and long-scan boundary.
+    // Both decode blocks use the same router. For two lanes, give
+    // the first block a separate prediction input: the second block's
+    // rows, different from its own. It must predict those routes exactly
+    // and still produce the resident output for its own rows.
     const StepPlan plans[] = {decodeStep(shape, 1), decodeStep(shape, 4), prefillStep(shape, 27),
                               prefillStep(shape, kMaximumRows), decodeStep(shape, 3), prefillStep(shape, 9),
-                              shortLanesStep(shape), decodeStep(shape, 2), prefillStep(shape, 64)};
+                              shortLanesStep(shape), decodeStep(shape, 2), prefillStep(shape, 64),
+                              prefillStep(shape, 95), prefillStep(shape, 96)};
     uint32_t index = 0;
     std::array<uint64_t, 2> rounds{};
     for (const StepPlan &step : plans)
       for (uint32_t block = 0; block < 2; ++block, ++index) {
-        rounds[step.lanes ? 1 : 0] += loadSteps(shape, step.plan.rows(), block == 0);
         const bool prefill = !step.lanes;
+        rounds[prefill ? 0 : 1] += loadSteps(shape, step.plan.rows(), block == 0, prefill);
         if (block == 0 || prefill) freshRows(backend, b, shape);
+        b.moe.predictionInput = {};
+        if (step.lanes == 2) {
+          if (block == 0) {
+            b.moe.predictionInput = b.moe.residual;
+          } else {
+            std::swap(b.input, b.residual);
+            std::swap(b.moe.input, b.moe.residual);
+          }
+        }
         const std::string label = formats + (prefill ? " prefill rows=" : " decode rows=") +
                                   std::to_string(step.plan.rows()) + " block " + std::to_string(block);
         const std::vector<uint16_t> want = runWeights(backend, m.weights, b, step);
@@ -522,7 +536,7 @@ int streamedExperts(MetalBackend &backend, const MoeShape &shape, const std::fil
                (unsigned long long)counted.resume.count);
         ++failures;
       }
-    printf("%-26s streamed decode B1-4, prefill 9/27/64/263 over two blocks: %llu of %llu routed experts read in "
+    printf("%-26s streamed decode B1-4, prefill 9/27/64/95/96/263 over two blocks: %llu of %llu routed experts read in "
            "%llu rounds (ahead: prefill %llu, decode %llu of %llu), %.1f MiB read, bitwise the resident "
            "experts' %s\n",
            formats.c_str(), (unsigned long long)read, (unsigned long long)routed,
@@ -537,6 +551,133 @@ int streamedExperts(MetalBackend &backend, const MoeShape &shape, const std::fil
     ++failures;
   }
   return failures;
+}
+
+// Consecutive blocks with different inputs but identical routers. Once
+// both loads hit, all the remaining reads are wrong guesses. Learn to
+// skip them, then route exactly the experts the store stopped fetching.
+void streamedPredictions(MetalBackend &backend, const MoeShape &shape, const std::filesystem::path &directory) {
+  const Model m = makeModel(backend, shape, Q4K, true);
+  ExpertFile file(m, directory / "experts.bin");
+  ExpertStore store(backend, file.blocks, shape,
+                    storeOptions(arenaBytes(m, shape.experts + 3) + kSpareBytes, file.blocks, shape));
+  growToCap(store);
+  std::array<BlockMoeWeights, 2> streamed{m.weights, m.weights};
+  for (uint32_t block = 0; block < 2; ++block) store.bind(block, streamed[block]);
+  const auto bytes = store.decodeStagingBytes();
+  constexpr uint64_t padding = 16384;
+  require(bytes && bytes < store.stats().stagingBytes, "no smaller staging for a single lane");
+  const auto memory = zeros(backend, bytes + 2 * padding, "expert-staging-test");
+  const auto borrowed = backend.view(memory, padding, bytes);
+  auto *guard = static_cast<uint8_t *>(memory.contents());
+  std::memset(guard, 0x56, memory.sizeBytes());
+  store.deferStaging(borrowed);
+  require(store.deferredStagingBytes() == store.stats().stagingBytes, "borrowed staging left full staging allocated");
+  const StepPlan step = decodeStep(shape, 1, 1);
+  Buffers a, b;
+  freshRows(backend, a, shape);
+  freshRows(backend, b, shape);
+  const auto first = runWeights(backend, m.weights, a, step);
+  const auto second = runWeights(backend, m.weights, b, step);
+  const auto pair = [&] {
+    require(runWeights(backend, streamed[0], a, step) == first &&
+                runWeights(backend, streamed[1], b, step) == second,
+            "an incorrect read-ahead changed the routed experts");
+  };
+  for (unsigned i = 0; i < 6; ++i) pair();
+  const auto before = store.stats().uses[1];
+  require(before.readAhead > before.prefetched, "the test did not exercise any incorrect predictions");
+  pair();
+  pair();
+  require(store.stats().uses[1].readBytes == before.readBytes, "decode kept reading the same wrong predictions");
+  require(runWeights(backend, streamed[0], a, step) == first &&
+              runWeights(backend, streamed[1], a, step) == first && store.stats().uses[1].read > before.read,
+          "the load did not fetch an expert skipped by read-ahead");
+  // One full block, and more rows than the small buffer holds at
+  // once. A read-ahead may still be writing when the prompt takes
+  // the space back.
+  for (uint32_t lanes : {1u, 4u}) {
+    const auto wide = decodeStep(shape, lanes, 8);
+    const auto want = runWeights(backend, m.weights, a, wide);
+    require(runWeights(backend, streamed[0], a, wide) == want, "decode with borrowed staging changed expert output");
+  }
+  store.restoreStaging();
+  require(!store.deferredStagingBytes(), "a prompt did not get its staging back");
+  for (uint64_t i = 0; i < padding; ++i)
+    require(guard[i] == 0x56 && guard[padding + bytes + i] == 0x56, "a load wrote outside the borrowed staging");
+  pair();
+  printf("  skipped repeated incorrect predictions and loaded on demand with borrowed staging ok\n");
+}
+
+// The small decode buffer frees staging to hold another chunk. Exercise
+// its slots, then take them away for pressure, a prompt, and idle release.
+void streamedStagingLoan(MetalBackend &backend, const MoeShape &shape, const std::filesystem::path &directory) {
+  const Model m = makeModel(backend, shape, Q4K, true);
+  ExpertFile file(m, directory / "experts.bin");
+  const uint32_t extra = shape.experts / 4;
+  ExpertStoreOptions options = storeOptions(arenaBytes(m, shape.experts + extra) + kSpareBytes, file.blocks, shape);
+  options.floorBytes = ExpertStore::fixedBytes(file.blocks, shape) + arenaBytes(m, shape.experts);
+  ExpertStore store(backend, file.blocks, shape, options);
+  splash::model::ExpertStorePool pool(store, true);
+  std::array<BlockMoeWeights, 2> streamed{m.weights, m.weights};
+  for (uint32_t i = 0; i < 2; ++i) store.bind(i, streamed[i]);
+  const auto workspace = zeros(backend, store.decodeStagingBytes(), "expert-decode-workspace");
+  const uint64_t staging = store.stats().stagingBytes;
+  store.deferStaging(workspace);
+  require(store.deferredStagingBytes() == staging, "a store below its cap held staging for slots");
+  store.restoreStaging();
+  growToCap(store);
+  const auto full = store.stats();
+  const auto lend = [&] {
+    store.deferStaging(workspace);
+    store.deferStaging(workspace);
+    const auto active = store.stats();
+    const auto state = pool.state();
+    require(active.slots == full.slots + extra && active.chunks == full.chunks + 1 &&
+                active.liveBytes == full.liveBytes && active.arenaBytes == full.arenaBytes &&
+                active.lentStagingBytes == staging && !store.deferredStagingBytes(),
+            "staging slots changed the allocation or were counted twice");
+    require(state.floorBytes + staging == full.floorBytes && state.releaseUnitBytes == staging &&
+                state.releaseUnits.size() == 2 && state.releaseUnits.back() == full.releaseUnitBytes &&
+                !state.growUnitBytes, "the staging loan is not the first reclaimable unit");
+  };
+  Buffers b;
+  const auto check = [&](const StepPlan &step) {
+    freshRows(backend, b, shape);
+    const auto want = runWeights(backend, m.weights, b, step);
+    for (const auto &block : streamed)
+      require(runWeights(backend, block, b, step) == want && slotsHoldTheirExperts(m, block, b, step.plan),
+              "staging exchange changed a routed expert or the result");
+  };
+  const auto prompt = prefillStep(shape, kMaximumRows);
+  const auto decode = decodeStep(shape, 4, 8);
+  check(prompt);
+  lend();
+  check(decode);
+  require(store.stats().resident > full.slots, "decode did not use the extra slots");
+  require(pool.release(1) == staging && store.deferredStagingBytes() == staging &&
+              store.stats().slots == full.slots && pool.state().currentBytes + staging == full.liveBytes,
+          "pressure reclaimed the wrong memory");
+  check(decode);
+  store.restoreStaging();
+  check(prompt);
+  lend();
+  check(decode);
+  store.restoreStaging();
+  require(store.stats().slots == full.slots && !store.deferredStagingBytes(), "a prompt did not recover staging");
+  check(prompt);
+  lend();
+  check(decode);
+  store.deferStaging();
+  require(store.deferredStagingBytes() == staging && store.stats().slots == full.slots,
+          "idle release kept the staging loan");
+  store.restoreStaging();
+  lend();
+  require(store.releaseToFloor() == staging + full.liveBytes - full.floorBytes &&
+              pool.state().currentBytes == pool.state().floorBytes, "staging loan remained above the floor");
+  store.restoreStaging();
+  check(prompt);
+  printf("  returned decode slots under pressure, on prompt admission and at idle ok\n");
 }
 
 // A long prefill chunk's loads are recycled before the experts a decode step
@@ -636,6 +777,10 @@ int streamedUnionLoads(MetalBackend &backend, const MoeShape &shape, const std::
         std::memset(b.moe.output.contents(), 0, b.moe.output.sizeBytes());
         parts.push_back({&b.moe, &plans[step].plan});
       }
+      // Down replaces the rows consumed by gate/up on each pass,
+      // including when resident tiles run before the load finishes.
+      auto &scratch = steps[0].moe.scratch;
+      scratch.expertOutput = backend.view(scratch.groupedInput, 0, scratch.expertOutput.sizeBytes());
       // The first step's, of the most rows, is the scratch they share.
       for (size_t step = 1; step < steps.size(); ++step)
         for (const auto shared :
@@ -1416,11 +1561,31 @@ int streamedPool(MetalBackend &backend, const MoeShape &shape, const std::filesy
   };
   // A long chunk of block 0 leaves its routed experts resident, which the
   // shrinks below compact.
+  store.readFirstBlockAhead(kMaximumRows);
   load(prefillStep(shape, kMaximumRows), 0);
+  if (!store.stats().uses[0].prefetched) fail("the first block took over no reads");
   // Shrinks: one unit, then everything above the floor at once.
   splash::model::PoolState state = requireState("at the cap");
   if (state.growUnitBytes || !state.releaseUnitBytes) fail("at the cap grows or has no unit to give back");
   ExpertStoreStats before = store.stats();
+  // Dropping only the staging preserves the slots and the number
+  // of bytes a shrink can return. A full release may follow either state.
+  const uint64_t allocated = backend.refreshMemoryStats().allocatedBytes;
+  store.deferStaging();
+  store.readFirstBlockAhead(kMaximumRows);
+  store.deferStaging();
+  const auto idle = pool.state();
+  if (!before.stagingBytes || store.deferredStagingBytes() != before.stagingBytes ||
+      backend.refreshMemoryStats().allocatedBytes + before.stagingBytes != allocated ||
+      idle.floorBytes + before.stagingBytes != state.floorBytes ||
+      idle.currentBytes + before.stagingBytes != state.currentBytes || idle.releaseUnitBytes != state.releaseUnitBytes ||
+      store.stats().resident != before.resident || store.released())
+    fail("returning the staging changed the live slots or miscounted the floor");
+  store.restoreStaging();
+  store.restoreStaging();
+  if (store.deferredStagingBytes() || backend.refreshMemoryStats().allocatedBytes != allocated ||
+      pool.state().currentBytes != state.currentBytes || store.stats().resident != before.resident)
+    fail("restoring only the staging lost slots or memory");
   uint64_t given = 0;
   const std::string logged = splash::test::capturedStderr([&] { given = pool.release(1); });
   ExpertStoreStats after = store.stats();
@@ -1447,6 +1612,7 @@ int streamedPool(MetalBackend &backend, const MoeShape &shape, const std::filesy
   if (!pool.grow(splash::test::admitAll) || pool.state().currentBytes != state.currentBytes + state.growUnitBytes)
     fail("a granted grow did not take the unit it named");
   // Released, it holds nothing.
+  store.deferStaging();
   store.release();
   if (pool.state().currentBytes || pool.state().floorBytes || pool.state().releaseUnitBytes ||
       pool.state().growUnitBytes || pool.release(UINT64_MAX))
@@ -2124,6 +2290,8 @@ int main(int argc, const char *argv[]) {
       MetalBackend backend(argv[1]);
       const splash::test::TemporaryDirectory directory("expert-store");
       int failures = 0;
+      streamedPredictions(backend, kShapes[1], directory.path());
+      streamedStagingLoan(backend, kShapes[1], directory.path());
       for (const MoeShape &shape : kShapes) {
         printf("%u experts, top %u, hidden %u, %u wide:\n", shape.experts, shape.expertsPerToken, shape.hiddenSize,
                shape.expertIntermediateSize);

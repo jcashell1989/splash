@@ -44,6 +44,9 @@
 // outputs are the same bits.
 #define GGUF_PREFILL_NARROW_COLUMNS 32u
 #define GGUF_PREFILL_NARROW_STEP 128u
+// One simdgroup per whole tile of a plain Q8_0 prefill projection.
+#define GGUF_PREFILL_Q80_ROWS 64u
+#define GGUF_PREFILL_Q80_COLUMNS 32u
 // Apple9 register tile: four simdgroups of GGUF_REGISTER_COLUMNS columns.
 #define GGUF_REGISTER_COLUMNS 16u
 #define GGUF_REGISTER_THREADS (GGUF_TILE_COLUMNS / GGUF_REGISTER_COLUMNS * 32u)

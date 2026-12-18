@@ -16,8 +16,11 @@ std::array<uint64_t, targetTensorCount> targetTensorBytes(const QwenTargetGeomet
   // Each of a chunk's sequences stages its rows in whole KV blocks
   // (ops::PagedAttention), the last of each block's rows unused.
   const uint64_t stagedRows = rows + uint64_t{shape.lanes} * (kTileRows - 1);
+  put(TargetTensor::LayerScratch, shape.layerScratch);
   put(TargetTensor::Hidden0, bytesFor<uint16_t>(rows * target.hiddenSize));
-  put(TargetTensor::Hidden1, bytesFor<uint16_t>(rows * target.hiddenSize));
+  // A hyper-connected layer carries its streams separately. Its
+  // final mix reuses the last FFN input (Qwen4ExpTarget::addPrefillEnd).
+  if (target.mixersAddToHidden()) put(TargetTensor::Hidden1, bytesFor<uint16_t>(rows * target.hiddenSize));
   put(TargetTensor::Normalized, bytesFor<uint16_t>(rows * target.hiddenSize));
   // The GDN layers' scratch, which a target without them has none of.
   const uint64_t gdnRows = target.stateLayout.layers ? rows : 0;
@@ -80,7 +83,8 @@ TargetRows prefillTargetRows(const RuntimeGeometry &geometry, const ops::Executi
                    // Any one sequence's splits: a chunk's sequences share the
                    // workspace in turn where they do not fit together.
                    .attention = attentionWorkspace(geometry, operators, ops::StepKind::Prefill),
-                   .moe = {}};
+                   .moe = {},
+                   .layerScratch = geometry.targetScratch.prefillLayer};
   if (target.ffnKind == QwenFfnKind::SparseMoe)
     shape.moe = operators.moeWorkspace(target.moeShape(), target.moeRouterFormat, kPrefillRows, ops::StepKind::Prefill);
   return shape;
@@ -97,7 +101,8 @@ TargetRows decodeTargetRows(const RuntimeGeometry &geometry, const ops::Executio
                    .chunkRows = decodeStorageRows(geometry.target.lanes),
                    .lanes = geometry.target.lanes,
                    .attention = {lane.partialsBytes * geometry.target.lanes, lane.statisticsBytes * geometry.target.lanes},
-                   .moe = {}};
+                   .moe = {},
+                   .layerScratch = geometry.targetScratch.decodeLayer};
   if (target.ffnKind == QwenFfnKind::SparseMoe)
     shape.moe = operators.moeWorkspace(target.moeShape(), target.moeRouterFormat, target.stepRows(),
                                      ops::StepKind::Decode);
@@ -183,13 +188,73 @@ std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometr
   return result;
 }
 
-uint64_t prefillArenaBytes(const RuntimeGeometry &geometry,
-                          const ops::ExecutionPlans &operators) {
-  uint64_t bytes = TargetArena::bytes(geometry.target, prefillTargetRows(geometry, operators));
-  for (uint64_t value : prefillTensorBytes(geometry, operators)) {
-    bytes = checkedAdd(bytes, alignUp(value), "prefill arena");
+// The frequencies and transient phases share an allocation. With no
+// prompt in progress it can hold one lane's expert reads and still
+// leave room for two reply captures in the transient part.
+struct PrefillArenaLayout final {
+  TargetRows rows;
+  std::array<uint64_t, prefillTensorCount> sizes, offsets{};
+  uint64_t transient, baseBytes, workspaceBytes, replyEnd, stagingBytes = 0;
+  bool wholeTarget = false;
+
+  static bool inWorkspace(uint32_t index) {
+    const auto tensor = static_cast<PrefillTensor>(index);
+    return tensor == PrefillTensor::TargetInverseFrequencies || tensor == PrefillTensor::DraftInverseFrequencies;
   }
-  return bytes;
+
+  PrefillArenaLayout(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators,
+                     uint64_t staging = 0, uint64_t reply = 0)
+      : rows(prefillTargetRows(geometry, operators)), sizes(prefillTensorBytes(geometry, operators)) {
+    const auto target = targetArenaLayout(geometry.target, rows);
+    transient = target.bytes - target.carriedBytes;
+    const uint64_t replies = reply <= transient / 2 ? 2 * reply : 0;
+    // If the staging needs more space, keep the target rows with
+    // the workspace only when the exchange releases more memory.
+    if (staging <= transient - replies) stagingBytes = staging;
+    else if (staging <= target.bytes - replies && staging > target.carriedBytes) {
+      wholeTarget = true;
+      stagingBytes = staging;
+    }
+    baseBytes = wholeTarget ? 0 : target.carriedBytes;
+    workspaceBytes = replyEnd = target.bytes - baseBytes;
+    transient = std::min(transient, replyEnd - stagingBytes);
+    for (uint32_t i = 0; i < sizes.size(); ++i) {
+      uint64_t &cursor = inWorkspace(i) ? workspaceBytes : baseBytes;
+      offsets[i] = cursor;
+      cursor = checkedAdd(cursor, alignUp(sizes[i]), "prefill arena");
+    }
+  }
+};
+
+uint64_t prefillArenaBytes(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators) {
+  const PrefillArenaLayout layout(geometry, operators);
+  return checkedAdd(layout.baseBytes, layout.workspaceBytes, "prefill arena");
+}
+
+PrefillArena::PrefillArena(metal::MetalBackend &backend, const RuntimeGeometry &geometry,
+                           const ops::ExecutionPlans &operators, uint64_t stagingBytes, uint64_t replyBytes)
+    : PrefillArena(backend, geometry, PrefillArenaLayout(geometry, operators, stagingBytes, replyBytes)) {}
+
+PrefillArena::PrefillArena(metal::MetalBackend &backend, const RuntimeGeometry &geometry,
+                           const PrefillArenaLayout &layout)
+    : chunks_(geometry.prefillChunks), transientBytes_(layout.transient), replyEnd_(layout.replyEnd),
+      base_(backend.allocateBuffer(layout.baseBytes, metal::BufferStorage::Shared, "qwen-shared-prefill")),
+      workspace_(backend.allocateBuffer(layout.workspaceBytes, metal::BufferStorage::Shared,
+                                        "qwen-shared-prefill-workspace")),
+      target_(backend, layout.wholeTarget ? workspace_ : base_, 0, geometry.target, layout.rows,
+              layout.wholeTarget ? metal::MetalBuffer{} : workspace_) {
+  if (layout.stagingBytes)
+    decodeStaging_ = backend.view(workspace_, 0, layout.stagingBytes);
+  for (uint32_t i = 0; i < layout.sizes.size(); ++i) {
+    if (!layout.sizes[i]) continue;
+    const auto &base = layout.inWorkspace(i) ? workspace_ : base_;
+    tensors_[i] = backend.view(base, layout.offsets[i], layout.sizes[i]);
+    if (chunks_ > 1 && prefillGroupTensor(static_cast<PrefillTensor>(i)))
+      chunkViews_[i] = TargetArena::groupViews(backend, base, layout.offsets[i], layout.sizes[i], chunks_);
+  }
+  if (chunks_ > 1) groupCell_ = groupCellBuffers(backend, get(PrefillTensor::GroupCell), geometry.target.stateLayout);
+  initializeFrequencies(geometry);
+  initializeCounters();
 }
 
 uint64_t plannedPrefillBytes(const RuntimeGeometry &geometry,
@@ -359,16 +424,31 @@ uint32_t decodeArenaLanes(const RuntimeGeometry &geometry, const ops::ExecutionP
   return held;
 }
 
-uint64_t decodeArenaBaseBytes(const RuntimeGeometry &geometry,
-                             const ops::ExecutionPlans &operators) {
-  uint64_t bytes = TargetArena::bytes(geometry.target, decodeTargetRows(geometry, operators));
-  const auto sizes = decodeTensorBytes(geometry, operators);
-  const uint32_t held = decodeArenaLanes(geometry, operators);
-  for (uint32_t tensor = 0; tensor < sizes.size(); ++tensor) {
-    const uint32_t shares = decodeTensorLanes(static_cast<DecodeTensor>(tensor), held);
-    bytes = checkedAdd(bytes, alignUp(checkedMultiply(sizes[tensor], shares, "decode tensor")), "decode arena");
-  }
-  return bytes;
+DecodeArenaLayout decodeArenaLayout(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators) {
+  const TargetArenaLayout target = targetArenaLayout(geometry.target, decodeTargetRows(geometry, operators));
+  DecodeArenaLayout result;
+  result.sizes = decodeTensorBytes(geometry, operators);
+  result.held = decodeArenaLanes(geometry, operators);
+  result.bytes = target.bytes;
+  const auto place = [&](uint32_t index, uint64_t offset) {
+    const uint32_t shares = decodeTensorLanes(static_cast<DecodeTensor>(index), result.held);
+    const uint64_t length = alignUp(checkedMultiply(result.sizes[index], shares, "decode tensor"));
+    result.offsets[index] = offset;
+    result.bytes = std::max(result.bytes, checkedAdd(offset, length, "decode arena"));
+  };
+  // The draft selector consumes its logits before the first target
+  // layer. The target head writes its logits after the last. Reuse
+  // the layers' transient region, preserving carried rows. A draft
+  // running ahead computes layers only (Runtime::decodeAsync).
+  constexpr uint32_t logits = static_cast<uint32_t>(DecodeTensor::Logits);
+  place(logits, target.carriedBytes);
+  for (uint32_t index = 0; index < decodeTensorCount; ++index)
+    if (index != logits) place(index, result.bytes);
+  return result;
+}
+
+uint64_t decodeArenaBaseBytes(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators) {
+  return decodeArenaLayout(geometry, operators).bytes;
 }
 
 ops::LinearScratchSize DecodeArena::linearScratchSize(

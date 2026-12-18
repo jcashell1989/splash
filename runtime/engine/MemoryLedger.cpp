@@ -379,23 +379,12 @@ struct MemoryLedger::Run final {
   bool costly = false;
 };
 
-// The one order units are counted and taken in: memory nothing needs that
-// frees now (the cache's units that need no write, by its walk); the units of
-// pools that cost only their rebuild; the cache's units that need a write
-// (Victim::write), a state the idle staging buffer writes, which frees at
-// once, and what frees once a write lands; the command between its passes,
-// the pages whose copies landed of the Spill lanes the claim releases, which
-// cost those lanes their blocks' reads, and the claimant's own conversion to
-// Spill; the other pools' units (the expert store's chunks, top first) down
-// to their floors, which cost reads while they stay away; what another
-// request uses, since its state in use costs it a re-prefill of its whole
-// prompt while a store chunk costs only reads until it regrows; last the
-// pooled buffers the next lane starts from, which the claim takes only once
-// nothing else in its reach is left. Within a stage the source registered
-// first goes first, then the pools; each source's own order is kept. What the
-// claim may not take (TakeRights) is left out, by its source or here for the
-// pools, not stopped at; a claim that does not wait for writes passes over
-// what frees only once one lands (Victim::later).
+// Count and take units in the same order (Stage below). Reclaim borrowed
+// chunks before forcing active lanes to spill. Taking a reserved chunk
+// costs future reads, but taking an active state costs a whole prefill.
+// Within a stage, visit sources in registration order, then pools, keeping
+// each source's order. Skip anything outside TakeRights, including deferred
+// frees when a claim cannot wait for writes.
 class MemoryLedger::Order final {
 public:
   struct Head final {
@@ -420,7 +409,10 @@ public:
       if (!account.pool)
         continue;
       Head head{.pool = AccountId{static_cast<uint8_t>(index)}, .state = account.pool->state()};
-      if (!(head.state.rebuildOnly ? rights.rebuiltPools : rights.storeAboveFloor))
+      // Borrowed units, like rebuildable pools, can be reclaimed by a
+      // start and by the host, never to grow another pool.
+      const bool reclaimable = head.state.rebuildOnly || head.state.borrowed;
+      if (!(reclaimable ? rights.rebuiltPools : rights.storeAboveFloor))
         continue;
       head.victim = poolUnit(head);
       heads.push_back(std::move(head));
@@ -428,12 +420,16 @@ public:
   }
 
   // The order's stages. What frees without a write comes first; from
-  // PassOrRelease on, a unit's loss costs work later (Run::costly), and a
+  // Borrowed on, a unit's loss costs work later (Run::costly), and a
   // pending unit holds those stages back.
-  enum class Stage : uint8_t { FreeNow, Rebuild, NeedsWrite, PassOrRelease, StoreAboveFloor, InUse, LaneStart };
+  enum class Stage : uint8_t {
+    FreeNow, Rebuild, NeedsWrite, Borrowed, PassOrRelease, StoreAboveFloor, InUse, LaneStart
+  };
   [[nodiscard]] static Stage stage(const Head &head) {
-    if (head.pool)
+    if (head.pool) {
+      if (head.state.borrowed) return Stage::Borrowed;
       return head.state.rebuildOnly ? Stage::Rebuild : Stage::StoreAboveFloor;
+    }
     if (head.victim->kind == VictimKind::LaneStart)
       return Stage::LaneStart;
     if (head.victim->kind != VictimKind::Memory)
@@ -947,10 +943,14 @@ bool MemoryLedger::grow(uint64_t freeBytes, const GrowthHost &host) {
       continue;
     // A unit the host refuses even when the cache funds it all is not
     // counted: the cache is not walked for it.
-    for (uint64_t unit = account.pool->state().growUnitBytes; unit && host.admits(unit, unit);
-         unit = account.pool->state().growUnitBytes) {
+    for (model::PoolState state = account.pool->state(); state.growUnitBytes; state = account.pool->state()) {
+      const uint64_t unit = state.growUnitBytes;
+      if (!host.admits(unit, unit)) break;
       const uint64_t room = saturatingSubtract(freeBytes, grownBytes);
       const uint64_t lacking = saturatingSubtract(saturatingAdd(unit, heldFor(spec, std::nullopt)), room);
+      // Borrowed chunks must not evict cached prefixes or
+      // trigger writes to pay for their own regrowth.
+      if (lacking && state.borrowed) break;
       uint64_t funded = 0;
       bool grown = true;
       if (lacking) {

@@ -43,6 +43,7 @@ struct HostMemoryPages {
 struct HostMemory final {
   uint64_t available = 0;
   uint64_t spare = 0;
+  uint64_t deferredTableBytes = 0; // Empty slots charged to the budget, absent from the host's page counts.
 };
 [[nodiscard]] HostMemory estimateHostMemory(const HostMemoryPages &pages,
                                             uint64_t pageSize,

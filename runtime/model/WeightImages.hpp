@@ -83,6 +83,13 @@ public:
   // it, so that its file reads the weights' layout at no memory (its plan's
   // parsed bytes, ImagePlan::planned). A restore under way refuses a load.
   [[nodiscard]] WeightFile load(ImagePlan image);
+  // Mark the final image as demand-loaded and release it. Full model
+  // restores also leave it out until its next use.
+  void deferLast(std::string_view component);
+  [[nodiscard]] uint64_t deferredBytes() const noexcept;
+  [[nodiscard]] bool canDefer() const noexcept { return last_ == Last::Resident; }
+  // Restore as part of admitting the first request that needs an encode.
+  void restoreDeferred();
   // What every image's file records the sources hold.
   [[nodiscard]] const std::string &contentIdentity() const noexcept { return contentIdentity_; }
   [[nodiscard]] bool released() const noexcept override { return released_; }
@@ -124,6 +131,10 @@ private:
   metal::MetalBackend *backend_;
   std::string contentIdentity_;
   std::vector<Image> images_;
+  // The deferred image stays last, with all its original views.
+  enum class Last { Required, Deferred, Resident };
+  Last last_ = Last::Required;
+  [[nodiscard]] size_t activeImages() const noexcept { return images_.size() - (last_ == Last::Deferred); }
   bool released_ = false;
   // The images restore() has taken back since release(), the last of them
   // written by writing_'s thread while that is set, until the next restore()

@@ -20,25 +20,24 @@
 // tables name alone. The kernels reach the chunks through their GPU
 // addresses, which the backend writes per dispatch and declares resident
 // once per encoder (metal::AddressTable); each chunk an encoder makes
-// resident costs GPU time, so they are few. A size of several blocks
-// streams: its slots are recycled across its blocks by adaptive replacement
-// (SlotRecycler), which keeps the experts decode steps route again and
-// again, and recycles a long prefill chunk's loads first. A size of one
-// block (a layer whose experts take formats no other layer's do, as a
-// dynamic quantization leaves some) holds every one of its experts, in its
-// floor chunk alone: they are read when the store is built or restored, and
-// nothing loads them again.
+// resident costs GPU time, so they are few. Blocks of the same size
+// share slots. On a miss, short prompts protect the next blocks first.
+// Decode weighs each sampled slot's recent reuse and distance to the
+// next visit. SlotRecycler handles long scans and fully pinned samples.
+// A size used by just one block keeps every expert in its floor chunk.
+// The store reads them once at construction or after a full release.
 //
 // A streamed block's load runs after its steps' grouping (ops::
 // MoeExpertStream), in rounds: each a host step of the command, which claims
 // a slot for each routed expert that is not resident (in the first round),
 // never one of an expert the same load routes, and reads the rows of some
 // of them into places of the store's staging, then a repack
-// (moe_expert_load) of those places into their slots. A load of at most 32
-// rows (a decode step's, or a prompt chunk's of so few rows)
-// is one round over every place; any other load stages half the places a
-// round, as many rounds as its rows may need, so that the other half is free
-// for the read-ahead below while the GPU repacks. A run of consecutive
+// (moe_expert_load) of those places into their slots. With full staging,
+// loads of up to 32 rows take one round. So do single prompt chunks below
+// the long-scan threshold if staging holds the whole block. One decoding
+// lane can borrow a smaller buffer and use more rounds for wider steps.
+// Multiple rounds use half the places each so the next round can read
+// into the other half while the GPU repacks. A run of consecutive
 // experts' rows that a file stores as they are is read straight from it
 // (F_NOCACHE without the buffer cache): its bytes widened to whole pages, into
 // places that start on a page, and the repack starts from the rows' offset
@@ -50,21 +49,27 @@
 //
 // Once a round has staged its experts, the next experts are read ahead while
 // the GPU runs, into the places the round left free, an expert at a time in
-// pieces of at most kAheadPieceBytes (whole, where reading any of its rows
+// pieces of at most kAheadPieceBytes (kBlockPieceBytes for a whole
+// block of a long prompt, or whole where reading any of its rows
 // reads all of its codes: GPTQ's, AWQ's), most likely first: the load's experts
-// of its next round, or after a cycle's load's round the next block's experts
+// of its next round, or after a single round the next block's experts
 // that are likely routed and not resident, those the next block's router
-// picks from the rows this block's input routes (the rows change little from
-// block to block), by their summed routing weights. A long chunk (rows * topK
-// >= 3 * experts) routes nearly every expert of the next block: one more host
-// step after its last repack reads them ahead into the whole staging, while
-// the GPU runs this block's experts and the next block's mixing. The next
-// round stops the read-ahead and takes over the experts it routes where they
-// are, reading what the readers had not (or failed to: a read ahead of an
-// expert no step routes is no failure).
+// picks from this block's input or an estimate of the next block's input
+// (Qwen4ExpTarget). Rank by summed routing weight, or on softmax
+// decode, by the margin over each row's last winner. Scale decode
+// guesses by their observed hit rate. Only the router decides which
+// experts run. A long chunk (rows * topK >= 3 * experts) routes nearly
+// every expert of the next block. Fetch the first block's missing
+// experts before the first command. A host step after each block's last
+// repack starts the next block's reads as the GPU runs this block's experts
+// and the next block's mixing. The next round stops the read-ahead and
+// finishes any missing or failed reads of the experts it routes. A failed
+// read of an expert it does not route does not fail the load.
 //
-// The live chunks and the staging are memory the engine gives back while
-// idle (model::WeightMemory): released, every slot is free. A restore takes
+// At idle, compact any staging slots into the dedicated chunks and
+// release staging. Trellis sources keep scales and signs in that space,
+// so only a full release can return theirs. On a full idle release
+// (model::WeightMemory) every slot is free. A restore takes
 // the floor chunks and the staging back in one part, as memory the next
 // request needs; the elastic chunks stay released for growTowardCap() to take
 // back as memory allows. It reads the experts of the sizes of one block
@@ -81,12 +86,14 @@
 // bind() set and which chunks are live, which changes between commands; the
 // loads on the backend's host-step thread, one at a time (metal::EventStep);
 // the reads of a read-ahead on the readers, until the next load, a release
-// or the store's end stops them; release(), restore(), releaseAboveFloor(),
-// releaseToFloor() and growTowardCap() on the engine thread while no command
+// or the store's end stops them; release(), restore(), deferStaging(),
+// restoreStaging(), readFirstBlockAhead(), releaseAboveFloor(), releaseToFloor() and
+// growTowardCap() on the engine thread while no command
 // is in flight (model::WeightMemory), so never beside a load, under the
-// store's mutex, which orders them against a read-ahead's start; a
-// read-ahead writes the staging alone, so they let it run on; released() on
-// the engine thread and stats() on any. Neither of those two waits for a
+// store's mutex. A resize of dedicated chunks can overlap a read-ahead.
+// A change to staging waits for its readers to stop.
+// released() and deferredStagingBytes() run on the engine thread and
+// stats() on any. None of those three queries waits for a
 // load: a status query never waits behind a command's reads.
 //
 // Shrinks and growth (releaseAboveFloor(), releaseToFloor(), growTowardCap())
@@ -185,12 +192,24 @@ public:
   void bind(uint32_t block, ops::BlockMoeWeights &weights);
   void addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLoadPart> parts, uint32_t block,
                const std::function<void()> &beside = {}) const override;
+  // At the start of a long prompt chunk, before submitting its first
+  // command, use the free staging to fetch block zero's missing experts.
+  void readFirstBlockAhead(uint32_t rows);
   [[nodiscard]] ExpertStoreStats stats() const;
   // The bytes its loads read from the sources, of both phases, as the last
   // round published them (ExpertStoreStats::Use::readBytes): a command's
   // reads are what it moved between its submission and its completion.
   // Any thread; never waits for a load.
   [[nodiscard]] uint64_t readBytes() const;
+  // One lane can use decodeStagingBytes() of the prefill workspace
+  // for reads. Keep the view alive until restoreStaging, a defer
+  // without a view, or a full release. At the cap the store can use
+  // full staging for extra slots, otherwise it releases the buffer.
+  // A new prompt restores full staging before using the shared arena.
+  [[nodiscard]] uint64_t decodeStagingBytes() const noexcept;
+  void deferStaging(const metal::MetalBuffer &borrow = {});
+  [[nodiscard]] uint64_t deferredStagingBytes() const noexcept;
+  void restoreStaging();
   // The live chunks and the staging, while no command is in flight;
   // restore() takes the floor chunks and the staging back in one part under
   // `admit`, leaves the elastic chunks to growTowardCap(), and reads the
@@ -198,23 +217,13 @@ public:
   [[nodiscard]] bool released() const noexcept override;
   void release() override;
   [[nodiscard]] bool restore(const metal::AllocationAdmission &admit) override;
-  // While memory is short: gives back the last live elastic chunk of the
-  // streamed size with the largest share of its slots above its floor. The
-  // experts it holds move to free slots below it, after as many of the
-  // size's experts as they outnumber those slots are evicted, those its
-  // recycling would recycle first; then no slot table names it, and no
-  // address table from the next command on. Returns the chunk's bytes; zero
-  // when every size is at its floor, while released, while a command is in
-  // flight, and where the store knows a load is unfinished (above). A
-  // reclaim that needs more calls it again. Each chunk it gives back logs a
-  // line: how long it took, the experts moved and evicted, and what the
-  // store holds after.
+  // First return any staging used for slots. Later calls return the
+  // last elastic chunk of the size furthest above its floor. Compact
+  // the slots and update the tables before releasing the buffer.
+  // Return zero at the floor, during a command or after a failed load.
   [[nodiscard]] uint64_t releaseAboveFloor();
-  // While memory is critically short: gives back every elastic chunk above
-  // each size's floor, as releaseAboveFloor() would one at a time, but in
-  // one compaction per size, which moves each expert that stays once rather
-  // than again with each chunk. Returns their bytes, zero where
-  // releaseAboveFloor() gives none; logs a line per size that shrank.
+  // Return any staging used for slots, then all remaining elastic
+  // chunks in one compaction per size. Returns the bytes released.
   [[nodiscard]] uint64_t releaseToFloor();
   // While memory is ample: takes back the next elastic chunk of the streamed
   // size with the smallest share of its slots above its floor, under

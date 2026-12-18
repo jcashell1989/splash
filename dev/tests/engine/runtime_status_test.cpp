@@ -804,6 +804,9 @@ void testStreamedExpertsStatus() {
   experts.uses[0].readBytes = 27000;
   require(status(experts).find("\"weights_read_bytes\":1973027000,") != std::string::npos,
           "the streamed experts' reads are not the disk's weights_read_bytes");
+  experts.deferredStagingBytes = experts.stagingBytes;
+  require(status(experts).find("\"staging_bytes\":0,\"slots\":8192,") != std::string::npos,
+          "idle staging still reported as allocated, or returning it removed slots");
 }
 
 // A target whose KV can spill reports what spilling does under kv_spill,

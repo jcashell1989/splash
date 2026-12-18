@@ -625,7 +625,19 @@ void checkDecodeArenaPages(const model::LoadedModel &loaded) {
     device.memoryBytesPerSecond = kBytesPerSecondPerCore * device.gpuCoreCount;
     const ops::ExecutionPlans plans(device, ops::Int8Activations::On);
     const ops::LinearScratchSize linear = model::DecodeArena::linearScratchSize(geometry, plans);
+    const auto layout = model::decodeArenaLayout(geometry, plans);
+    const auto target = model::targetArenaLayout(geometry.target, model::decodeTargetRows(geometry, plans));
+    const auto logits = static_cast<uint32_t>(model::DecodeTensor::Logits);
+    require(layout.offsets[logits] == target.carriedBytes, "logits must start after all carried rows");
+    uint64_t end = std::max(target.bytes, target.carriedBytes + alignUp(layout.held * layout.sizes[logits]));
+    for (uint32_t index = 0; index < model::decodeTensorCount; ++index) {
+      if (index == logits) continue;
+      const auto tensor = static_cast<model::DecodeTensor>(index);
+      require(layout.offsets[index] == end, "a decode tensor overlaps the logits or wastes a page");
+      end += alignUp(model::decodeTensorLanes(tensor, layout.held) * layout.sizes[index]);
+    }
     uint64_t pages = model::decodeArenaBaseBytes(geometry, plans);
+    require(pages == end, "unused tail after the decode tensors");
     for (const uint64_t scratch : {model::DecodeArena::gateScratchBytes(geometry, plans), linear.input, linear.sums,
                                    linear.partials, linear.counters, linear.rotated})
       pages += alignUp(scratch);
@@ -643,7 +655,8 @@ void checkDecodeArenaPages(const model::LoadedModel &loaded) {
 // Apple10's (Apple11 plans as Apple10), and `prefill`, Apple9's, Apple10's
 // and Apple11's, are what model::plannedDecodeBytes and plannedPrefillBytes
 // give a runtime of four lanes on 20 cores, which the planning of more lanes
-// leaves as they are. A dense target's prefill arena holds its two half
+// leaves as they are. Logits share the transient layer workspace across
+// all lanes, past the carried rows. A dense target's prefill arena holds its two half
 // chunks' group cell, one GDN layer's state (3.26 MB on Qwen3.8-27B). The
 // 20-core Apple10 (an M5 Pro) runs a MoE target's chunks whose routes average
 // 64 an expert on 64-row expert tiles (the 35B's 2048 rows), whose scratch
@@ -655,7 +668,8 @@ void checkDecodeArenaPages(const model::LoadedModel &loaded) {
 // arena, whose context reaches sharded block selection (past 128K tokens),
 // holds its selection scratch: 131,104 B a row, 8.4 MB at four lanes' 64 rows;
 // its decode and prefill arenas each hold its mix norms' dot parts and
-// counters (ops::HyperNormScratch), a page each.
+// counters (ops::HyperNormScratch), a page each. Transient mixes and
+// block selection share a workspace in the prefill buffer.
 void checkArenasHoldTheirLanes(const char *name, const model::LoadedModel &loaded, std::array<uint64_t, 2> decode,
                                std::array<uint64_t, 3> prefill) {
   const model::StreamedParts parts = model::StreamedParts::loaded(loaded);
@@ -1070,7 +1084,8 @@ void checkNarrowDraftArenas(const char *name, const decltype(Weights::layout) &l
 // A target arena overlays mutually exclusive transient layer phases (GDN,
 // attention, dense FFN and MoE FFN) past the carried group tensors: every
 // carried tensor stays disjoint from every other tensor, every pair within one
-// phase stays disjoint, every tensor is page-aligned and fits within the
+// phase except the consumed grouped inputs and their replacement outputs
+// stays disjoint, every tensor is page-aligned and fits within the
 // arena's bytes, and any model with two non-empty transient phases uses less
 // memory than placing all tensors end to end.
 void checkTargetArenaTransientAliasing(const char *name, const model::LoadedModel &loaded) {
@@ -1083,6 +1098,13 @@ void checkTargetArenaTransientAliasing(const char *name, const model::LoadedMode
     const model::TargetArenaLayout layout = model::targetArenaLayout(geometry.target, shape);
     require(layout.bytes == model::TargetArena::bytes(geometry.target, shape),
             std::string(name) + " " + kind + ": target arena bytes disagree with its layout");
+    const auto tensorSize = [&](model::TargetTensor tensor) { return layout.sizes[static_cast<uint32_t>(tensor)]; };
+    require(bool(tensorSize(model::TargetTensor::Hidden1)) == geometry.target.mixersAddToHidden() &&
+                tensorSize(model::TargetTensor::Normalized) == tensorSize(model::TargetTensor::Hidden0),
+            std::string(name) + " " + kind + ": wrong number or size of hidden row buffers");
+    require(tensorSize(model::TargetTensor::LayerScratch) == shape.layerScratch &&
+                bool(shape.layerScratch) == !geometry.target.mixersAddToHidden(),
+            std::string(name) + " " + kind + ": wrong layer workspace");
     uint64_t unaliased = 0;
     std::array<uint64_t, static_cast<uint32_t>(model::TargetPhase::Count)> phaseBytes{};
     for (uint32_t i = 0; i < model::targetTensorCount; ++i) {
@@ -1101,6 +1123,13 @@ void checkTargetArenaTransientAliasing(const char *name, const model::LoadedMode
                                   phase == other;
         if (!mustDisjoint) continue;
         const uint64_t otherStart = layout.offsets[j], otherEnd = otherStart + alignUp(layout.sizes[j]);
+        if (i == model::moeTensorIndex(&ops::MoeScratch::groupedInput) &&
+            j == model::moeTensorIndex(&ops::MoeScratch::expertOutput) && !geometry.target.moeTrellisExperts &&
+            shape.moe.tileCountBytes == sizeof(MoeTileCount) && layout.sizes[j] <= size) {
+          require(start == otherStart && otherEnd <= end,
+                  std::string(name) + " " + kind + ": down did not reuse the consumed grouped input");
+          continue;
+        }
         require(end <= otherStart || otherEnd <= start,
                 std::string(name) + " " + kind + ": carried or same-phase target tensors overlap");
       }
@@ -1122,7 +1151,14 @@ void checkTargetArenaTransientAliasing(const char *name, const model::LoadedMode
     streamed.experts = true;
     const auto grouped =
         model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32, streamed);
-    checkShape(grouped, model::prefillTargetRows(grouped, plans), "prefill-group");
+    const auto rows = model::prefillTargetRows(grouped, plans);
+    checkShape(grouped, rows, "prefill-group");
+    auto rotated = grouped;
+    rotated.target.moeTrellisExperts = true;
+    checkShape(rotated, rows, "rotated down input");
+    auto chained = rows;
+    chained.moe.tileCountBytes += sizeof(uint32_t);
+    checkShape(grouped, chained, "chained passes");
   }
 }
 
@@ -1181,14 +1217,14 @@ int main() {
     checkLaneScratch(loadedModel<model::Qwen3_6MoeWeights>(model::kQwen3_5_122BLayout, test::qwen3_5_122BDraft()));
     // Decode arenas: a layer's transient tensors share one region by phase (TargetArena), and the draft
     // selector's partial ids and values are sized for its most shards (32), two buffers of four lanes' 28 positions.
-    checkArenasHoldTheirLanes("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>(), {443'416'576, 424'689'664},
+    checkArenasHoldTheirLanes("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>(), {379'846'656, 361'119'744},
                               {517'390'336, 498'663'424, 498'663'424});
-    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {270'221'312, 263'602'176},
-                              {320'421'888, 307'544'064, 307'380'224});
+    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {206'651'392, 200'032'256},
+                              {269'271'040, 256'229'376, 256'229'376});
     checkArenasHoldTheirLanes("Qwen3.8-Flash-Next", loadedModel<model::Qwen4ExpWeights>(),
-                              {405'078'016, 397'148'160}, {815'497'216, 799'113'216, 799'113'216});
+                              {317'669'376, 309'739'520}, {389'775'360, 373'391'360, 373'391'360});
     checkArenasHoldTheirLanes("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>(),
-                              {183'189'504, 179'863'552}, {598'278'144, 590'446'592, 590'233'600});
+                              {131'727'360, 128'401'408}, {522'780'672, 514'949'120, 514'736'128});
     checkShardedSelectionScratch();
     checkTargetArenaTransientAliasing("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>());
     checkTargetArenaTransientAliasing("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>());

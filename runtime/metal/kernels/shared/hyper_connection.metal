@@ -91,8 +91,19 @@ inline void hyper_norm_loaded_row(device float *streams, device const float *nor
       const uint c = s * kNormHidden + tid + i * kRowThreads;
       const float v = xs[s][i] * scale[s] * ns[i];
       out[c] = bfloat(v);
-      if (p.inject)
+      if constexpr (kNormHidden == 2048) ns[i] = v;
+      else if (p.inject)
         for (uint j = 0; j < kStreams; ++j) dots[j] += inject[ulong(j) * width + c] * v;
+    }
+    // At 2048, finish one injection dot at a time. The eight values
+    // fit in registers. At 2560 the longer live range costs more and
+    // changes the compiler's grouping of the floating-point sums.
+    if constexpr (kNormHidden == 2048) {
+      if (p.inject)
+        for (uint j = 0; j < kStreams; ++j) {
+          const device float *w = inject + ulong(j) * width + s * kNormHidden + tid;
+          for (uint i = 0; i < kNormValues; ++i) dots[j] += w[i * kRowThreads] * ns[i];
+        }
     }
   }
   if (!p.inject) return;

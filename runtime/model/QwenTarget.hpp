@@ -313,6 +313,8 @@ struct QwenTargetPrefillBuffers final {
   ops::LinearScratch linearScratch{};
   std::array<metal::MetalBuffer, 2> hidden;
   metal::MetalBuffer normalized;
+  // Transient work between mixer and FFN passes (TargetPhase::Layer).
+  metal::MetalBuffer layerScratch;
   metal::MetalBuffer captured;
   metal::MetalBuffer gdnPacked;
   metal::MetalBuffer gdnQueries;
@@ -444,6 +446,9 @@ struct QwenTargetFoldBuffers final {
 struct QwenTargetScratchBytes final {
   uint64_t prefill = 0;
   uint64_t decode = 0;
+  // Additional scratch overlaid with each arena's mixer and FFN passes.
+  uint64_t prefillLayer = 0;
+  uint64_t decodeLayer = 0;
 };
 
 // A layer's FFN, of one kind: its MoE block, null for a dense FFN, and its
@@ -516,6 +521,11 @@ public:
 
   // The step scratch the target allocated itself (qwenTargetScratchBytes).
   [[nodiscard]] virtual QwenTargetScratchBytes allocatedScratchBytes() const noexcept;
+  // Between requests the target may drop its private prefill allocation.
+  // Restore it inside the next lane's admission, with all of its bytes.
+  virtual void deferPrefill() {}
+  [[nodiscard]] virtual uint64_t deferredPrefillBytes() const noexcept { return 0; }
+  virtual void restorePrefill() {}
 
   [[nodiscard]] const ops::Projection &
   vocabularyProjection() const noexcept;
@@ -555,7 +565,7 @@ public:
   // history alone, as a capture's GDN scans and QSA pending keys run the
   // kernels of every prefill (Runtime::warmupPrefill creates its pipelines).
   virtual void addInsideCapture(metal::CommandGraph &graph, metal::MetalBuffer auxiliaryIn,
-                                metal::MetalBuffer captured) const;
+                                metal::MetalBuffer captured, const metal::MetalBuffer &layerScratch) const;
   // Writes the inputs the target makes on the CPU of batch lane `lane`'s
   // verify rows, those from `position` on of `request`, before the cycle's
   // commands are encoded. `path`, the tokens of the lane's verify path from

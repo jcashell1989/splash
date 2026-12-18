@@ -220,15 +220,36 @@ void testWeightImages(MetalBackend &backend, const std::filesystem::path &root) 
         splash::test::restoreWeights(images);
         require(!images.released() && backend.memoryStats().allocatedBytes >= baseline + fileBytes && readBack(),
                 "GPU read of a restored image section was incorrect");
+        rejects([&] { images.deferLast("another-image"); }, "last resident",
+                "deferral took the wrong component");
+        images.deferLast("test/valid.bin");
+        require(!images.released() && images.deferredBytes() == fileBytes &&
+                    !retained.contents() && backend.memoryStats().allocatedBytes == baseline,
+                "deferring the image left it resident");
+        images.restoreDeferred();
+        require(!images.deferredBytes() && readBack(), "restoring the deferred image changed its view");
         images.release();
+        splash::test::restoreWeights(images);
+        require(!images.released() && !retained.contents() && images.deferredBytes() == fileBytes,
+                "a full restore reloaded a demand-loaded image");
+        // Exercise ordinary and deferred restores against the same edited file.
+        splash::model::WeightImages ordinary(backend, "fixture");
+        WeightFile normal = ordinary.load(fileImage(validPath, "test/valid.bin", "TEST0001", 7, 9));
+        static_cast<void>(normal.section(sizeof(expected), "payload"));
+        normal.finish();
+        ordinary.release();
         descriptor = open(validPath.c_str(), O_WRONLY | O_CLOEXEC);
         const uint32_t edit = 1;
         require(descriptor >= 0 &&
                     pwrite(descriptor, &edit, sizeof(edit), kWeightFileAlignment) == sizeof(edit),
                 "unable to write the loaded file");
         close(descriptor);
-        rejects([&] { splash::test::restoreWeights(images); }, "written while the model is loaded",
+        rejects([&] { splash::test::restoreWeights(ordinary); }, "written while the model is loaded",
                 "a restore read a file written since it was opened");
+        rejects([&] { images.restoreDeferred(); }, "written while the model is loaded",
+                "a deferred restore read a changed file");
+        require(!retained.contents() && images.deferredBytes() == fileBytes,
+                "a failed restore left a deferred image resident");
     }
     retained = MetalBuffer{};
     require(backend.memoryStats().allocatedBytes == baseline,
@@ -729,9 +750,9 @@ void testSyntheticModel(MetalBackend &backend,
                     model.vision.files.size() == 1 &&
                     declaredBytes(model.vision.files) == expected.visionBytes,
                 "vision role records are incomplete");
-        require(streamableWeights(root, descriptor, {}).loadedBytes ==
-                    expected.targetBytes + expected.draftBytes +
-                        expected.visionBytes,
+        const auto sized = streamableWeights(root, descriptor, {});
+        require(sized.visionBytes == expected.visionBytes &&
+                    sized.loadedBytes == expected.targetBytes + expected.draftBytes + expected.visionBytes,
                 "the weight budget does not count every image");
         require(loadedTarget.actualAllocatedBytes +
                     model.draft.actualAllocatedBytes +
@@ -812,6 +833,20 @@ void testSyntheticModel(MetalBackend &backend,
                                                      bytes.end());
                                }),
                 "restored weights differ from the loaded ones");
+        // A text-only wake must leave the tower deferred until an image
+        // needs it. Its first encode reuses the original, validated views.
+        model.images->deferLast(model.vision.files.front().relativePath);
+        model.images->release();
+        splash::test::restoreWeights(*model.images);
+        require(model.images->contents().back().bytes.empty() &&
+                    backend.memoryStats().allocatedBytes - baseline == actualTrackedBytes - expected.visionBytes,
+                "an idle restore reloaded deferred vision weights");
+        model.images->restoreDeferred();
+        model.images->restoreDeferred();
+        const auto visionBytes = model.images->contents().back().bytes;
+        require(std::equal(visionBytes.begin(), visionBytes.end(), loaded.back().begin(), loaded.back().end()) &&
+                    backend.memoryStats().allocatedBytes - baseline == actualTrackedBytes,
+                "a first encode did not restore the vision weights exactly once");
     }
     require(backend.memoryStats().allocatedBytes == baseline,
             "the model's allocations survived its destruction");

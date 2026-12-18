@@ -122,9 +122,9 @@ MemoryAuditResult auditActualMemory(const EngineMemoryPlan &plan,
     return fail(MemoryAuditError::ArithmeticOverflow,
                 "elastic memory sum overflowed", actual);
   }
-  // The expert store starts at its floor, the chunks above it the plan's
-  // all the same (hostHeldBackBytes): until it grows into them, state and
-  // KV may take what it has not, which the ledger takes back for its growth.
+  // The expert store starts at its floor. Until it grows into the rest
+  // of its reservation (hostHeldBackBytes), state and KV may use it.
+  // Loans from spill memory start only after this warmup audit.
   const uint64_t weightsGrown = actual.targetWeightsBytes > budget.targetWeightsBytes
                                     ? actual.targetWeightsBytes - budget.targetWeightsBytes
                                     : 0;
