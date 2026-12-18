@@ -2212,6 +2212,11 @@ void testDecodeArenaHoldsAStepsPackedRows(const char *metallibPath) {
             "a lane's rows of a decode row tensor are not its packed rows");
   }
   const metal::MetalBuffer hidden = arena.target().get(model::TargetTensor::Hidden0);
+  const auto layout = model::targetArenaLayout(geometry.target, arena.target().shape());
+  const auto logits = arena.all(model::DecodeTensor::Logits);
+  require(at(logits) == at(hidden) + layout.carriedBytes &&
+              at(logits) + logits.sizeBytes() <= at(arena.all(model::DecodeTensor::InputTokens)),
+          "logits overlap live decode inputs or miss the transient workspace");
   const metal::MetalBuffer hiddenRows = arena.rows(model::TargetTensor::Hidden0, lane);
   require(hidden.sizeBytes() == kStepRows * hiddenRow && at(hiddenRows) == at(hidden) + lane.first * hiddenRow &&
               hiddenRows.sizeBytes() == lane.rows * hiddenRow,

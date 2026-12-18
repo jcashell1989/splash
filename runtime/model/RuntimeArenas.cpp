@@ -359,16 +359,31 @@ uint32_t decodeArenaLanes(const RuntimeGeometry &geometry, const ops::ExecutionP
   return held;
 }
 
-uint64_t decodeArenaBaseBytes(const RuntimeGeometry &geometry,
-                             const ops::ExecutionPlans &operators) {
-  uint64_t bytes = TargetArena::bytes(geometry.target, decodeTargetRows(geometry, operators));
-  const auto sizes = decodeTensorBytes(geometry, operators);
-  const uint32_t held = decodeArenaLanes(geometry, operators);
-  for (uint32_t tensor = 0; tensor < sizes.size(); ++tensor) {
-    const uint32_t shares = decodeTensorLanes(static_cast<DecodeTensor>(tensor), held);
-    bytes = checkedAdd(bytes, alignUp(checkedMultiply(sizes[tensor], shares, "decode tensor")), "decode arena");
-  }
-  return bytes;
+DecodeArenaLayout decodeArenaLayout(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators) {
+  const TargetArenaLayout target = targetArenaLayout(geometry.target, decodeTargetRows(geometry, operators));
+  DecodeArenaLayout result;
+  result.sizes = decodeTensorBytes(geometry, operators);
+  result.held = decodeArenaLanes(geometry, operators);
+  result.bytes = target.bytes;
+  const auto place = [&](uint32_t index, uint64_t offset) {
+    const uint32_t shares = decodeTensorLanes(static_cast<DecodeTensor>(index), result.held);
+    const uint64_t length = alignUp(checkedMultiply(result.sizes[index], shares, "decode tensor"));
+    result.offsets[index] = offset;
+    result.bytes = std::max(result.bytes, checkedAdd(offset, length, "decode arena"));
+  };
+  // The draft selector consumes its logits before the first target
+  // layer. The target head writes its logits after the last. Reuse
+  // the layers' transient region, preserving carried rows. A draft
+  // running ahead computes layers only (Runtime::decodeAsync).
+  constexpr uint32_t logits = static_cast<uint32_t>(DecodeTensor::Logits);
+  place(logits, target.carriedBytes);
+  for (uint32_t index = 0; index < decodeTensorCount; ++index)
+    if (index != logits) place(index, result.bytes);
+  return result;
+}
+
+uint64_t decodeArenaBaseBytes(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators) {
+  return decodeArenaLayout(geometry, operators).bytes;
 }
 
 ops::LinearScratchSize DecodeArena::linearScratchSize(

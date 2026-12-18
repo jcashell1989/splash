@@ -817,14 +817,22 @@ constexpr uint32_t decodeTensorCount =
 [[nodiscard]] std::array<uint64_t, decodeTensorCount>
 decodeTensorBytes(const RuntimeGeometry &geometry,
                   const ops::ExecutionPlans &operators);
+struct DecodeArenaLayout final {
+  std::array<uint64_t, decodeTensorCount> sizes{}, offsets{};
+  uint32_t held = 0;
+  uint64_t bytes = 0;
+};
+[[nodiscard]] DecodeArenaLayout decodeArenaLayout(const RuntimeGeometry &geometry,
+                                                   const ops::ExecutionPlans &operators);
+
 // A decode tensor is one allocation of every lane's. A row tensor's prefix
 // of n lanes holds ExecutionLimits::stepRows(n) rows, the most of a step of
 // n lanes. Lanes are never separated by arena-alignment holes; only whole
 // tensor boundaries are aligned. The target step tensors (decodeTargetRows)
-// precede them, at the base's start as a prefill arena's: after the lanes'
-// tensors (297 MiB of the 27B's), the 27B's B1 step's 64 down projections
-// took 2-6% longer on a 20-core M5 Pro, 20 to 53 of them up to 14% slower,
-// other layers each run (decode-profile).
+// start at the base and share their transient region with the logits.
+// When placed after the lanes' tensors (297 MiB of the 27B's), the 27B's
+// B1 step's 64 down projections took 2-6% longer on a 20-core M5 Pro, 20 to
+// 53 of them up to 14% slower, other layers each run (decode-profile).
 [[nodiscard]] uint64_t decodeArenaBaseBytes(const RuntimeGeometry &geometry,
                                             const ops::ExecutionPlans &operators);
 // The arena's base and its gate and linear scratch buffers, each in whole
@@ -844,33 +852,22 @@ public:
   DecodeArena(metal::MetalBackend &backend, RuntimeGeometry geometry,
                const ops::ExecutionPlans &operators)
       : backend_(backend), geometry_(std::move(geometry)),
-        base_(backend_.allocateBuffer(decodeArenaBaseBytes(geometry_, operators), metal::BufferStorage::Shared,
-                                      "qwen-shared-decode")),
-        target_(backend_, base_, 0, geometry_.target, decodeTargetRows(geometry_, operators)),
-        held_(decodeArenaLanes(geometry_, operators)) {
-    if (held_ > kLaneCount)
+        layout_(decodeArenaLayout(geometry_, operators)),
+        base_(backend_.allocateBuffer(layout_.bytes, metal::BufferStorage::Shared, "qwen-shared-decode")),
+        target_(backend_, base_, 0, geometry_.target, decodeTargetRows(geometry_, operators)) {
+    if (layout_.held > kLaneCount)
       throw std::logic_error("decode arena holds more lanes than its slices");
-    auto sizes = decodeTensorBytes(geometry_, operators);
-    uint64_t cursor = TargetArena::bytes(geometry_.target, target_.shape());
-    for (uint32_t tensor = 0; tensor < sizes.size(); ++tensor) {
-      uint64_t stride = sizes[tensor];
-      offsets_[tensor] = cursor;
-      sizes_[tensor] = sizes[tensor];
-      const uint32_t shares = decodeTensorLanes(static_cast<DecodeTensor>(tensor), held_);
-      if (sizes[tensor]) {
-        for (uint32_t lane = 0; lane < shares; ++lane) {
-          tensors_[lane][tensor] = backend_.view(
-              base_, cursor + uint64_t{lane} * stride, sizes[tensor]);
-        }
-        for (uint32_t lanes = 1; lanes <= held_; ++lanes) {
-          slices_[lanes - 1][tensor] = backend_.view(
-              base_, cursor, uint64_t{decodeTensorLanes(static_cast<DecodeTensor>(tensor), lanes)} * stride);
-        }
-      }
-      cursor += alignUp(checkedMultiply(stride, shares, "decode tensor"));
+    for (uint32_t tensor = 0; tensor < decodeTensorCount; ++tensor) {
+      const uint64_t offset = layout_.offsets[tensor], stride = layout_.sizes[tensor];
+      if (!stride) continue;
+      const auto key = static_cast<DecodeTensor>(tensor);
+      const uint32_t shares = decodeTensorLanes(key, layout_.held);
+      for (uint32_t lane = 0; lane < shares; ++lane)
+        tensors_[lane][tensor] = backend_.view(base_, offset + uint64_t{lane} * stride, stride);
+      for (uint32_t lanes = 1; lanes <= layout_.held; ++lanes)
+        slices_[lanes - 1][tensor] =
+            backend_.view(base_, offset, uint64_t{decodeTensorLanes(key, lanes)} * stride);
     }
-    if (cursor != decodeArenaBaseBytes(geometry_, operators))
-      throw std::logic_error("decode arena mismatch");
     // Sampled rows' draws return their arrival counts to zero; they start
     // there.
     const metal::MetalBuffer arrivals =
@@ -912,7 +909,7 @@ public:
   // The first `lanes` lanes of `tensor`, a view built with the arena: a
   // decode step binds dozens of these, so none allocates.
   [[nodiscard]] const metal::MetalBuffer &batchSlice(DecodeTensor tensor, uint32_t lanes) const {
-    if (!lanes || lanes > held_)
+    if (!lanes || lanes > layout_.held)
       throw std::out_of_range("invalid decode batch width");
     // Model-specific scratch is represented by an empty buffer.  The
     // selected target graph consumes either dense-FFN or MoE tensors, never
@@ -933,7 +930,7 @@ public:
       throw std::invalid_argument("a lane's own decode tensor holds no step rows");
     const uint32_t index = static_cast<uint32_t>(tensor);
     // A lane's share holds a verify block's rows (decodeTensorBytes).
-    return stepRows(base_, offsets_[index], sizes_[index] / kDecodeRows, rows);
+    return stepRows(base_, layout_.offsets[index], layout_.sizes[index] / kDecodeRows, rows);
   }
   [[nodiscard]] metal::MetalBuffer rows(TargetTensor tensor, ops::LaneRows rows) const {
     const metal::MetalBuffer whole = target_.get(tensor);
@@ -990,16 +987,13 @@ private:
 
   metal::MetalBackend &backend_;
   RuntimeGeometry geometry_;
+  DecodeArenaLayout layout_;
   metal::MetalBuffer base_;
   TargetArena target_;
-  // The lanes its tensors hold (decodeArenaLanes).
-  uint32_t held_ = 0;
   std::array<std::array<metal::MetalBuffer, decodeTensorCount>, kLaneCount> tensors_{};
   // slices_[lanes - 1][tensor]: batchSlice's views, empty for an unused
   // tensor.
   std::array<std::array<metal::MetalBuffer, decodeTensorCount>, kLaneCount> slices_{};
-  std::array<uint64_t, decodeTensorCount> offsets_{};
-  std::array<uint64_t, decodeTensorCount> sizes_{};
   metal::MetalBuffer gateScratch_;
   ops::LinearScratch linearScratch_;
   uint64_t bytes_ = 0;

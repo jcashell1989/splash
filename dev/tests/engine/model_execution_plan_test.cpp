@@ -625,7 +625,19 @@ void checkDecodeArenaPages(const model::LoadedModel &loaded) {
     device.memoryBytesPerSecond = kBytesPerSecondPerCore * device.gpuCoreCount;
     const ops::ExecutionPlans plans(device, ops::Int8Activations::On);
     const ops::LinearScratchSize linear = model::DecodeArena::linearScratchSize(geometry, plans);
+    const auto layout = model::decodeArenaLayout(geometry, plans);
+    const auto target = model::targetArenaLayout(geometry.target, model::decodeTargetRows(geometry, plans));
+    const auto logits = static_cast<uint32_t>(model::DecodeTensor::Logits);
+    require(layout.offsets[logits] == target.carriedBytes, "logits must start after all carried rows");
+    uint64_t end = std::max(target.bytes, target.carriedBytes + alignUp(layout.held * layout.sizes[logits]));
+    for (uint32_t index = 0; index < model::decodeTensorCount; ++index) {
+      if (index == logits) continue;
+      const auto tensor = static_cast<model::DecodeTensor>(index);
+      require(layout.offsets[index] == end, "a decode tensor overlaps the logits or wastes a page");
+      end += alignUp(model::decodeTensorLanes(tensor, layout.held) * layout.sizes[index]);
+    }
     uint64_t pages = model::decodeArenaBaseBytes(geometry, plans);
+    require(pages == end, "unused tail after the decode tensors");
     for (const uint64_t scratch : {model::DecodeArena::gateScratchBytes(geometry, plans), linear.input, linear.sums,
                                    linear.partials, linear.counters, linear.rotated})
       pages += alignUp(scratch);
@@ -643,7 +655,8 @@ void checkDecodeArenaPages(const model::LoadedModel &loaded) {
 // Apple10's (Apple11 plans as Apple10), and `prefill`, Apple9's, Apple10's
 // and Apple11's, are what model::plannedDecodeBytes and plannedPrefillBytes
 // give a runtime of four lanes on 20 cores, which the planning of more lanes
-// leaves as they are. A dense target's prefill arena holds its two half
+// leaves as they are. Logits share the transient layer workspace across
+// all lanes, past the carried rows. A dense target's prefill arena holds its two half
 // chunks' group cell, one GDN layer's state (3.26 MB on Qwen3.8-27B). The
 // 20-core Apple10 (an M5 Pro) runs a MoE target's chunks whose routes average
 // 64 an expert on 64-row expert tiles (the 35B's 2048 rows), whose scratch
@@ -1182,14 +1195,14 @@ int main() {
     checkLaneScratch(loadedModel<model::Qwen3_6MoeWeights>(model::kQwen3_5_122BLayout, test::qwen3_5_122BDraft()));
     // Decode arenas: a layer's transient tensors share one region by phase (TargetArena), and the draft
     // selector's partial ids and values are sized for its most shards (32), two buffers of four lanes' 28 positions.
-    checkArenasHoldTheirLanes("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>(), {443'416'576, 424'689'664},
+    checkArenasHoldTheirLanes("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>(), {379'846'656, 361'119'744},
                               {517'390'336, 498'663'424, 498'663'424});
-    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {270'221'312, 263'602'176},
+    checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {206'651'392, 200'032'256},
                               {320'421'888, 307'544'064, 307'380'224});
     checkArenasHoldTheirLanes("Qwen3.8-Flash-Next", loadedModel<model::Qwen4ExpWeights>(),
-                              {381'337'600, 373'407'744}, {709'443'584, 693'059'584, 693'059'584});
+                              {317'767'680, 309'837'824}, {709'443'584, 693'059'584, 693'059'584});
     checkArenasHoldTheirLanes("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>(),
-                              {183'189'504, 179'863'552}, {598'278'144, 590'446'592, 590'233'600});
+                              {131'727'360, 128'401'408}, {598'278'144, 590'446'592, 590'233'600});
     checkShardedSelectionScratch();
     checkTargetArenaTransientAliasing("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>());
     checkTargetArenaTransientAliasing("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>());
