@@ -416,6 +416,14 @@ refuses a model whose images, with the pipeline and runtime reserves, one
 lane's state, the KV runway and any disk tier state staging, exceed the hard
 budget, so a model that can never fit is not loaded.
 
+A model that streams experts releases its vision weight image after the
+startup audit. The budget still reserves it once. The first request that
+needs an image encode takes its memory back with the lane allocation and
+runs the original writer, including its source checks, before binding the
+encoder. Text requests and images covered by a restored prefix leave it
+deferred, even across an idle release. After its first use it stays with
+the other weight images.
+
 When the idle release passes without a request, the memory control between
 commands has the engine release the images' memory (`Engine::releaseIdleWeights`,
 `WeightResidency`, `WeightImages::release`): their buffers are freed, the

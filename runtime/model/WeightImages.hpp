@@ -83,6 +83,13 @@ public:
   // it, so that its file reads the weights' layout at no memory (its plan's
   // parsed bytes, ImagePlan::planned). A restore under way refuses a load.
   [[nodiscard]] WeightFile load(ImagePlan image);
+  // After startup validation, release the named final image until its
+  // first use. The other images can still be released and restored as
+  // usual while this one stays deferred.
+  void deferLast(std::string_view component);
+  [[nodiscard]] uint64_t deferredBytes() const noexcept;
+  // Called inside the first user's allocation admission, between commands.
+  void restoreDeferred();
   // What every image's file records the sources hold.
   [[nodiscard]] const std::string &contentIdentity() const noexcept { return contentIdentity_; }
   [[nodiscard]] bool released() const noexcept override { return released_; }
@@ -124,6 +131,9 @@ private:
   metal::MetalBackend *backend_;
   std::string contentIdentity_;
   std::vector<Image> images_;
+  // The deferred image stays last, with all its original views.
+  bool deferred_ = false;
+  [[nodiscard]] size_t activeImages() const noexcept { return images_.size() - deferred_; }
   bool released_ = false;
   // The images restore() has taken back since release(), the last of them
   // written by writing_'s thread while that is set, until the next restore()

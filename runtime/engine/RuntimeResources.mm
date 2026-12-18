@@ -10,6 +10,7 @@
 #include "model/ExpertStore.hpp"
 #include "model/ModelSizing.hpp"
 #include "model/RuntimeArenas.hpp"
+#include "model/WeightImages.hpp"
 #include "model/WeightStore.hpp"
 #include "ops/AneFfnMeasurement.hpp"
 #include "ops/KvSlotFormat.hpp"
@@ -1593,6 +1594,11 @@ bool RuntimeResources::closePersistentCache() {
     return false;
   }
   return true;
+}
+
+void RuntimeResources::deferVisionWeights() {
+  if (model_.expertStore() && !model_.vision.files.empty())
+    model_.images->deferLast(model_.vision.files.back().relativePath);
 }
 
 model::RuntimeContext RuntimeResources::modelContext() {

@@ -594,6 +594,7 @@ std::unique_ptr<ServingRuntime> ServingRuntime::start(
           resources->cacheIdentity().cachedStates, " (--cached-states), activations ",
           modelRuntime->activationsDescription(config.nativeLoop.engine.maxContext), " (--activations)",
           resources->aneFfnMinimumRows() ? "; the Neural Engine FFN split multiplies its share in int8" : "", ".");
+  resources->deferVisionWeights();
   // The pools start at their floors and grow before Ready into the room the
   // host's rule for growth leaves (MemoryGovernor::growToTargets), which
   // serving's control passes keep to, at macOS's pressure now: a warning that
