@@ -342,6 +342,14 @@ struct TargetRows final {
 // another starts. In particular, the lists attention reads stay separate.
 enum class TargetPhase : uint8_t { Carried, Gdn, Attention, DenseFfn, MoeFfn, Layer, Count };
 
+// The index of a named MoE field in a target arena.
+[[nodiscard]] constexpr uint32_t moeTensorIndex(metal::MetalBuffer ops::MoeScratch::*buffer) {
+  for (size_t field = 0; field < ops::kMoeScratchFields.size(); ++field)
+    if (ops::kMoeScratchFields[field].buffer == buffer)
+      return static_cast<uint32_t>(moeScratchTensor<TargetTensor>(field));
+  throw std::logic_error("unknown MoE scratch field");
+}
+
 [[nodiscard]] constexpr TargetPhase targetTensorPhase(TargetTensor tensor) {
   if (targetGroupTensor(tensor)) return TargetPhase::Carried;
   switch (tensor) {
@@ -381,9 +389,7 @@ enum class TargetPhase : uint8_t { Carried, Gdn, Attention, DenseFfn, MoeFfn, La
                           &ops::MoeScratch::expertOutput, &ops::MoeScratch::inputCodes,
                           &ops::MoeScratch::inputScales, &ops::MoeScratch::groupedCodes,
                           &ops::MoeScratch::groupedScales})
-    for (size_t field = 0; field < ops::kMoeScratchFields.size(); ++field)
-      if (ops::kMoeScratchFields[field].buffer == pass && tensor == moeScratchTensor<TargetTensor>(field))
-        return TargetPhase::MoeFfn;
+    if (static_cast<uint32_t>(tensor) == moeTensorIndex(pass)) return TargetPhase::MoeFfn;
   throw std::logic_error("a target tensor names no layer phase");
 }
 // Each tensor's phase as a constant: a tensor that names none throws, which
@@ -425,6 +431,18 @@ struct TargetArenaLayout final {
   for (uint32_t index = 0; index < targetTensorCount; ++index) {
     const TargetPhase phase = targetTensorPhase(static_cast<TargetTensor>(index));
     if (phase == TargetPhase::Carried) continue;
+    // Once gate/up has consumed a grouped row, down can replace it.
+    // The resident and loaded passes use disjoint sets of live rows.
+    // Trellis rotates the down input into that space. Chained passes
+    // (counters after the grid) can still be reading the gathered rows.
+    constexpr auto input = moeTensorIndex(&ops::MoeScratch::groupedInput);
+    constexpr auto output = moeTensorIndex(&ops::MoeScratch::expertOutput);
+    static_assert(input < output);
+    if (index == output && !target.moeTrellisExperts && shape.moe.tileCountBytes == sizeof(MoeTileCount) &&
+        layout.sizes[input] >= layout.sizes[output]) {
+      layout.offsets[index] = layout.offsets[input];
+      continue;
+    }
     uint64_t &cursor = cursors[static_cast<uint32_t>(phase)];
     layout.offsets[index] = cursor;
     cursor = checkedAdd(cursor, alignUp(layout.sizes[index]), "target arena");

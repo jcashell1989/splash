@@ -1084,7 +1084,8 @@ void checkNarrowDraftArenas(const char *name, const decltype(Weights::layout) &l
 // A target arena overlays mutually exclusive transient layer phases (GDN,
 // attention, dense FFN and MoE FFN) past the carried group tensors: every
 // carried tensor stays disjoint from every other tensor, every pair within one
-// phase stays disjoint, every tensor is page-aligned and fits within the
+// phase except the consumed grouped inputs and their replacement outputs
+// stays disjoint, every tensor is page-aligned and fits within the
 // arena's bytes, and any model with two non-empty transient phases uses less
 // memory than placing all tensors end to end.
 void checkTargetArenaTransientAliasing(const char *name, const model::LoadedModel &loaded) {
@@ -1122,6 +1123,13 @@ void checkTargetArenaTransientAliasing(const char *name, const model::LoadedMode
                                   phase == other;
         if (!mustDisjoint) continue;
         const uint64_t otherStart = layout.offsets[j], otherEnd = otherStart + alignUp(layout.sizes[j]);
+        if (i == model::moeTensorIndex(&ops::MoeScratch::groupedInput) &&
+            j == model::moeTensorIndex(&ops::MoeScratch::expertOutput) && !geometry.target.moeTrellisExperts &&
+            shape.moe.tileCountBytes == sizeof(MoeTileCount) && layout.sizes[j] <= size) {
+          require(start == otherStart && otherEnd <= end,
+                  std::string(name) + " " + kind + ": down did not reuse the consumed grouped input");
+          continue;
+        }
         require(end <= otherStart || otherEnd <= start,
                 std::string(name) + " " + kind + ": carried or same-phase target tensors overlap");
       }
@@ -1143,7 +1151,14 @@ void checkTargetArenaTransientAliasing(const char *name, const model::LoadedMode
     streamed.experts = true;
     const auto grouped =
         model::RuntimeGeometry::from(loaded, kv::Format::Int8, ops::GdnStateFormat::Float32, streamed);
-    checkShape(grouped, model::prefillTargetRows(grouped, plans), "prefill-group");
+    const auto rows = model::prefillTargetRows(grouped, plans);
+    checkShape(grouped, rows, "prefill-group");
+    auto rotated = grouped;
+    rotated.target.moeTrellisExperts = true;
+    checkShape(rotated, rows, "rotated down input");
+    auto chained = rows;
+    chained.moe.tileCountBytes += sizeof(uint32_t);
+    checkShape(grouped, chained, "chained passes");
   }
 }
 
@@ -1205,11 +1220,11 @@ int main() {
     checkArenasHoldTheirLanes("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>(), {379'846'656, 361'119'744},
                               {517'390'336, 498'663'424, 498'663'424});
     checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {206'651'392, 200'032'256},
-                              {320'421'888, 307'544'064, 307'380'224});
+                              {269'271'040, 256'229'376, 256'229'376});
     checkArenasHoldTheirLanes("Qwen3.8-Flash-Next", loadedModel<model::Qwen4ExpWeights>(),
-                              {317'669'376, 309'739'520}, {513'196'032, 496'812'032, 496'812'032});
+                              {317'669'376, 309'739'520}, {413'958'144, 397'574'144, 397'574'144});
     checkArenasHoldTheirLanes("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>(),
-                              {131'727'360, 128'401'408}, {598'278'144, 590'446'592, 590'233'600});
+                              {131'727'360, 128'401'408}, {522'780'672, 514'949'120, 514'736'128});
     checkShardedSelectionScratch();
     checkTargetArenaTransientAliasing("Qwen3.8-27B", loadedModel<model::Qwen3_8Weights>());
     checkTargetArenaTransientAliasing("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>());

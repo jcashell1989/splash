@@ -1287,6 +1287,12 @@ copy of its routed rows fewer an application (on the 32-core M5 Max, Inkling-2-M
 of 16 rows takes 1.2% less GPU time, 0.3% at one row). Merging the selection into the grouping's
 dispatch instead did not pay there: a dependent dispatch costs about 1.4 µs in a command, less than
 the merged kernel's added work.
+For separate gate/up and down passes, the target arena lets the down
+projection replace the gathered input rows. On a streamed block the
+resident and loaded passes write disjoint sets of live rows. Chained
+passes can still be reading those rows, and trellis experts use them
+for rotation, so those plans keep separate buffers.
+
 The expert passes launch the live tiles alone: the grouping kernel writes each
 pass's grid with the tile count, and the pass reads it as an indirect dispatch
 (`ComputeDispatch::indirectThreadgroups`). They find a routed expert through the block's slot table

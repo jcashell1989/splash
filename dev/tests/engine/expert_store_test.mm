@@ -684,6 +684,10 @@ int streamedUnionLoads(MetalBackend &backend, const MoeShape &shape, const std::
         std::memset(b.moe.output.contents(), 0, b.moe.output.sizeBytes());
         parts.push_back({&b.moe, &plans[step].plan});
       }
+      // Down replaces the rows consumed by gate/up on each pass,
+      // including when resident tiles run before the load finishes.
+      auto &scratch = steps[0].moe.scratch;
+      scratch.expertOutput = backend.view(scratch.groupedInput, 0, scratch.expertOutput.sizeBytes());
       // The first step's, of the most rows, is the scratch they share.
       for (size_t step = 1; step < steps.size(); ++step)
         for (const auto shared :
