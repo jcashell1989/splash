@@ -2531,6 +2531,8 @@ struct Runtime::Impl {
                                     QwenPrefillLayers layers) {
     const bool begins = !layers.first, ends = layers.end == geometry.target.layers;
     const std::vector<PrefillChunk> chunks = preparePrefill(items, entries);
+    if (auto *experts = model.expertStore(); begins && experts && !chunks.empty())
+      experts->readFirstBlockAhead(chunks.front().rows);
     const uint32_t lanes = static_cast<uint32_t>(items.size());
     // Each lane's parts, (chunk, sequence) in order.
     std::array<std::vector<std::pair<uint32_t, uint32_t>>, kLaneCount> parts;

@@ -1490,7 +1490,9 @@ int streamedPool(MetalBackend &backend, const MoeShape &shape, const std::filesy
   };
   // A long chunk of block 0 leaves its routed experts resident, which the
   // shrinks below compact.
+  store.readFirstBlockAhead(kMaximumRows);
   load(prefillStep(shape, kMaximumRows), 0);
+  if (!store.stats().uses[0].prefetched) fail("the first block took over no reads");
   // Shrinks: one unit, then everything above the floor at once.
   splash::model::PoolState state = requireState("at the cap");
   if (state.growUnitBytes || !state.releaseUnitBytes) fail("at the cap grows or has no unit to give back");
@@ -1499,6 +1501,7 @@ int streamedPool(MetalBackend &backend, const MoeShape &shape, const std::filesy
   // of bytes a shrink can return. A full release may follow either state.
   const uint64_t allocated = backend.refreshMemoryStats().allocatedBytes;
   store.deferStaging();
+  store.readFirstBlockAhead(kMaximumRows);
   store.deferStaging();
   const auto idle = pool.state();
   if (!before.stagingBytes || store.deferredStagingBytes() != before.stagingBytes ||

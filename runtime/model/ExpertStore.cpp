@@ -43,6 +43,11 @@ constexpr uint32_t kNoSlot = UINT32_MAX;
 // what it takes on eighteen.
 constexpr uint64_t kAheadPieceBytes = 512 << 10;
 constexpr unsigned kAheadReaders = 4;
+// A long prompt is likely to use the whole block. More readers and
+// larger pieces keep up with the previous layer on an M5 Pro. Keep
+// the smaller reads for guesses and for the next staging round.
+constexpr uint64_t kBlockPieceBytes = 1 << 20;
+constexpr unsigned kBlockReaders = 12;
 // The rows a decode load stages its experts for in one round,
 // predicting the next block's and keeping the GPU awake as a decode step's
 // load does: four lanes of a draft's block. On a 48 GB M5 Pro, staging for
@@ -544,6 +549,7 @@ struct ExpertStore::Impl {
     std::vector<uint8_t> counted;
   } ahead;
   struct Plan final {
+    bool wholeBlock = false;
     uint32_t block = kNoSlot;
     std::vector<uint32_t> experts;
     ExpertStoreStats::Use *use = nullptr;
@@ -794,6 +800,11 @@ void ExpertStore::Impl::stage(uint32_t index, uint32_t capacity, ExpertStoreStat
   // staging slots with their readers until those reads complete.
   const std::vector<Piece> &aheadPieces = ahead.reads.pieces;
   const SsdReaders::Batch *batch = ahead.batch.get();
+  // A different command may have taken over the staging. If a
+  // halted reader per place could leave too few free for this round,
+  // wait for those last pieces too before reusing their places.
+  const bool drain = std::min<size_t>(pending.size(), capacity) + kBlockReaders > places.count &&
+                     (ahead.block != index || shape.experts > places.count);
   const auto reading = [&](size_t piece) { return piece < batch->taken() && !batch->ended(piece); };
   for (size_t piece = 0, end = 0; batch && piece < aheadPieces.size(); piece = end) {
     const uint32_t at = aheadPieces[piece].group;
@@ -802,7 +813,7 @@ void ExpertStore::Impl::stage(uint32_t index, uint32_t capacity, ExpertStoreStat
     const bool routed = ahead.block == index && waiting[group.expert];
     bool ended = true;
     for (size_t rest = piece; rest < end; ++rest) {
-      if (routed && reading(rest)) {
+      if ((routed || drain) && reading(rest)) {
         // Hand a normal read straight on. If the read stalls, do not
         // keep the host-step runner busy until it returns.
         const auto until = AwakeClock::now() + std::chrono::microseconds(500);
@@ -909,6 +920,7 @@ std::span<const uint32_t> ExpertStore::Impl::predictedExperts(uint32_t index, ui
 // first), which the step's `then` starts (startAhead).
 void ExpertStore::Impl::planAhead(uint32_t index, std::span<const uint32_t> experts, ExpertStoreStats::Use &use) {
   plan.block = index;
+  plan.wholeBlock = false;
   plan.experts.assign(experts.begin(), experts.end());
   plan.use = &use;
 }
@@ -931,7 +943,8 @@ void ExpertStore::Impl::startAhead() {
       if (place == places.count) break;
       // Expert after expert, so that the experts a round finds read whole
       // are the likeliest; a piece starts on a page and so ends on one.
-      addGroup(ahead.reads, plan.block, expert, 1, place++, places, kAheadPieceBytes);
+      addGroup(ahead.reads, plan.block, expert, 1, place++, places,
+               plan.wholeBlock ? kBlockPieceBytes : kAheadPieceBytes);
     }
     const uint32_t block = std::exchange(plan.block, kNoSlot);
     if (ahead.reads.groups.empty()) return;
@@ -944,7 +957,7 @@ void ExpertStore::Impl::startAhead() {
           const Piece &piece = ahead.reads.pieces[task];
           readPiece(ahead.reads.groups[piece.group], piece);
         },
-        kAheadReaders);
+        plan.wholeBlock ? kBlockReaders : kAheadReaders);
   } catch (const std::exception &error) {
     plan.block = kNoSlot;
     if (failure.empty()) failure = std::string("reading experts ahead failed: ") + error.what();
@@ -1313,14 +1326,26 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, boo
 }
 
 void ExpertStore::Impl::readBlockAhead(uint32_t index, LoadUse use) {
-  std::lock_guard lock(mutex);
   if (!failure.empty()) throw std::runtime_error("expert store failed earlier: " + failure);
-  // The GPU repacked the load's last round: no place is taken.
+  // The first command has not started or the GPU repacked the
+  // load's last round. No place is taken.
   std::ranges::fill(taken, uint8_t{0});
   std::vector<uint32_t> experts;
   for (const uint32_t expert : everyExpert)
     if (blocks[index].slot[expert] == kNoSlot) experts.push_back(expert);
   planAhead(index, experts, counters.uses[static_cast<size_t>(use)]);
+  plan.wholeBlock = use == LoadUse::Prefill;
+}
+
+void ExpertStore::readFirstBlockAhead(uint32_t rows) {
+  Impl &impl = *impl_;
+  if (!impl.longChunk(rows) || !impl.streams(0)) return;
+  {
+    std::lock_guard lock(impl.mutex);
+    if (!impl.mayShrink() || !impl.staging.allocatedBytes()) return;
+    impl.readBlockAhead(0, LoadUse::Prefill);
+  }
+  impl.startAhead();
 }
 
 ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, ops::MoeShape shape,
@@ -1593,8 +1618,10 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
   // next block's mixing, as many as the next load would otherwise read
   // with the GPU waiting.
   if (impl.longChunk(rows) && block + 1 < impl.blocks.size() && impl.streams(block + 1))
-    graph.host([impl = impl_, block, use] { impl->readBlockAhead(block + 1, use); }, timed,
-               metal::HostStepGpu::Idle, startAhead);
+    graph.host([impl = impl_, block, use] {
+      std::lock_guard lock(impl->mutex);
+      impl->readBlockAhead(block + 1, use);
+    }, timed, metal::HostStepGpu::Idle, startAhead);
 }
 
 ExpertStoreStats ExpertStore::stats() const {

@@ -776,9 +776,11 @@ off` loads every expert, as a SIZE that holds them all does.
   this block's input. Qwen4 can give it a closer estimate during decode by
   applying the next FFN's mix to the current streams. The readers favor
   experts that proved useful when predicted. This affects only SSD reads.
-  After a long prefill chunk's last repack, one more host step uses the
-  whole staging buffer to read the next block's absent experts. A load
-  takes the read-ahead over without
+  A long prefill chunk starts fetching the first block's missing experts
+  as the engine builds the command. After each block's last repack one
+  more host step uses the whole staging buffer to read the next block's
+  missing experts. Those reads use up to twelve readers with 1 MiB pieces.
+  A load takes the read-ahead over without
   waiting for its reads of experts it does not route, and a read ahead of an
   expert no load routes may fail without failing anything. A decode step
   loads and predicts only the experts its lanes' rows route, none of a row of

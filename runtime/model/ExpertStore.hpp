@@ -52,7 +52,8 @@
 //
 // Once a round has staged its experts, the next experts are read ahead while
 // the GPU runs, into the places the round left free, an expert at a time in
-// pieces of at most kAheadPieceBytes (whole, where reading any of its rows
+// pieces of at most kAheadPieceBytes (kBlockPieceBytes for a whole
+// block of a long prompt, or whole where reading any of its rows
 // reads all of its codes: GPTQ's, AWQ's), most likely first: the load's experts
 // of its next round, or after a single round the next block's experts
 // that are likely routed and not resident, those the next block's router
@@ -61,8 +62,9 @@
 // each guess by the fraction of that expert's past guesses that proved
 // useful. Predictions affect only reads. The router still decides which
 // experts run. A long chunk (rows * topK >= 3 * experts) routes nearly
-// every expert of the next block. One more host step after its last
-// repack reads them all ahead as the GPU runs this block's experts
+// every expert of the next block. Fetch the first block's missing
+// experts before the first command. A host step after each block's last
+// repack starts the next block's reads as the GPU runs this block's experts
 // and the next block's mixing. The next round stops the read-ahead and
 // finishes any missing or failed reads of the experts it routes. A failed
 // read of an expert it does not route does not fail the load.
@@ -88,7 +90,7 @@
 // loads on the backend's host-step thread, one at a time (metal::EventStep);
 // the reads of a read-ahead on the readers, until the next load, a release
 // or the store's end stops them; release(), restore(), deferStaging(),
-// restoreStaging(), releaseAboveFloor(), releaseToFloor() and
+// restoreStaging(), readFirstBlockAhead(), releaseAboveFloor(), releaseToFloor() and
 // growTowardCap() on the engine thread while no command
 // is in flight (model::WeightMemory), so never beside a load, under the
 // store's mutex, which orders them against a read-ahead's start; a
@@ -193,6 +195,9 @@ public:
   void bind(uint32_t block, ops::BlockMoeWeights &weights);
   void addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLoadPart> parts, uint32_t block,
                const std::function<void()> &beside = {}) const override;
+  // At the start of a long prompt chunk, before submitting its first
+  // command, use the free staging to fetch block zero's missing experts.
+  void readFirstBlockAhead(uint32_t rows);
   [[nodiscard]] ExpertStoreStats stats() const;
   // The bytes its loads read from the sources, of both phases, as the last
   // round published them (ExpertStoreStats::Use::readBytes): a command's
