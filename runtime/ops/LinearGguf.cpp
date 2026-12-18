@@ -539,6 +539,14 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
         bindings.insert(bindings.end(), {s.plane0, s.plane1Slot(), s.meta});
       }
       bindings.push_back(b.output);
+      // The Q8_0 simdgroup owns 64 whole rows. Partial tiles keep
+      // the usual 32-row padding and the existing tail handling.
+      if (format == GGUF_FMT_Q80 && calibration_.singleSimdgroupQ80 &&
+          plan.destination() == FloatOutput::BFloat16 && w.rows % GGUF_PREFILL_Q80_ROWS == 0) {
+        graph.add("gguf_prefill_q80_a_sg", std::move(bindings), params,
+                  {w.rows / GGUF_PREFILL_Q80_ROWS, columns / GGUF_PREFILL_Q80_COLUMNS, 1}, {32, 1, 1});
+        continue;
+      }
       // A grid that leaves cores idle runs the narrow tile (prefillColumns).
       const uint32_t tile = prefillColumns(calibration_, w.rows, columns, k);
       const std::string kernel =
