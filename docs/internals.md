@@ -431,12 +431,16 @@ On a target with streamed experts or spilled KV, the control pass also
 checks which prompt buffers are still in use (`Runtime::releaseIdleMemory`).
 An unfinished resident prompt holds its rows across commands. Once the
 last such prompt finishes, Qwen4 can return its private prefill scratch,
-and the shared arena can return the carried rows and linear counters.
-The transient workspace and rotary frequency tables stay allocated
-through decode because the lane can borrow space to capture its reply.
-With no resident lane, that workspace goes back too. The expert store
-retires outstanding read-ahead before it frees the SSD staging buffer.
-It keeps its live slots. Sources with trellis signs and scales in that
+and the shared arena can return its prompt buffers. The transient
+workspace and rotary frequency tables stay allocated through decode.
+One lane can borrow the start of the workspace for SSD reads while
+two reply captures fit at the end, clear of the frequency tables.
+Where that needs some carried rows as well, the arena retains them only
+when the exchange saves memory. Wider steps can stage several rounds.
+The next prompt restores full staging before it writes to the arena.
+With no resident lane, both allocations go back. The expert store
+finishes outstanding reads before giving back either buffer and keeps
+its live slots. Sources with trellis signs and scales in the staging
 buffer keep it until a full release. The planned floor and cap still
 include staging. While it is absent the pool deducts the same amount
 from its live floor, cap and current bytes so that the same chunks remain

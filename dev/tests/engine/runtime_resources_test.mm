@@ -1126,7 +1126,7 @@ void testYarnRuntime(const char *metallibPath) {
   const EngineMemoryBreakdown &budget = resources->memoryPlan().breakdown();
   std::unique_ptr<model::RuntimeModel> runtime;
   require(static_cast<bool>(admit(budget.sharedPrefillBytes + budget.sharedDecodeBytes, [&] {
-            model::PrefillArena arena(context.backend, geometry, context.operators);
+            model::PrefillArena arena(context.backend, geometry, context.operators, 65536, 16384);
             const auto frequencies = arena.get(model::PrefillTensor::TargetInverseFrequencies);
             const auto carried = arena.get(model::PrefillTensor::Captured, 0);
             const auto reply = arena.borrowTarget(context.backend, 16384, 1);
@@ -1136,6 +1136,14 @@ void testYarnRuntime(const char *metallibPath) {
                     "the prefill arena does not hold YaRN's frequencies and a reply");
             auto *marker = static_cast<uint32_t *>(reply.contents());
             *marker = 1234;
+            const auto first = arena.borrowTarget(context.backend, 16384, 0);
+            require(first && first.contents() != reply.contents(), "reply slots overlap");
+            auto *previous = static_cast<uint32_t *>(first.contents());
+            *previous = 4321;
+            const auto staging = arena.decodeStaging();
+            require(staging.contents() && staging.sizeBytes() == 65536, "no prefill space to borrow for experts");
+            std::memset(staging.contents(), 0x56, staging.sizeBytes());
+            require(*previous == 4321 && *marker == 1234, "expert reads wrote into a reply slot");
             arena.defer(context.backend, true);
             const uint64_t decoding = arena.bytes();
             require(decoding && decoding < ready && arena.deferredBytes() == ready - decoding &&

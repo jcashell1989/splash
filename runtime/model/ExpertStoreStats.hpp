@@ -24,7 +24,7 @@ struct ExpertStoreStats final {
   uint64_t chunks = 0;
   uint64_t arenaBytes = 0; // the live chunks of every size
   uint64_t stagingBytes = 0; // planned at the floor and the cap
-  uint64_t deferredStagingBytes = 0; // not backed while idle or after a full release
+  uint64_t deferredStagingBytes = 0; // full staging returned during decode, idle or a full release
   uint64_t slots = 0;    // the live chunks'
   uint64_t experts = 0;  // every block's routed experts
   uint64_t resident = 0; // slots holding an expert

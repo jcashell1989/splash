@@ -199,9 +199,13 @@ public:
   // reads are what it moved between its submission and its completion.
   // Any thread; never waits for a load.
   [[nodiscard]] uint64_t readBytes() const;
-  // With no request using the store, its SSD scratch can go back
-  // without evicting a slot. Restore it under the next lane's admission.
-  void deferStaging();
+  // Return SSD staging without evicting a slot. One lane decoding
+  // alone can borrow decodeStagingBytes() of prefill memory instead.
+  // Keep that view allocated until restoreStaging, a defer without
+  // a view, or a full release. The next lane restores full staging
+  // under admission before using the prefill arena.
+  [[nodiscard]] uint64_t decodeStagingBytes() const noexcept;
+  void deferStaging(const metal::MetalBuffer &borrow = {});
   [[nodiscard]] uint64_t deferredStagingBytes() const noexcept;
   void restoreStaging();
   // The live chunks and the staging, while no command is in flight;

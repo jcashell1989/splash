@@ -14,6 +14,7 @@
 #include "model/WeightImages.hpp"
 #include "model/WeightLayout.hpp"
 #include "model/WeightSource.hpp"
+#include "ops/LaneRows.hpp"
 
 #include <algorithm>
 #include <array>
@@ -504,6 +505,22 @@ struct ExpertStore::Impl {
   // slots and their projections' sources (MoE::addExpertLoad's), and its
   // grid (MTLDispatchThreadgroupsIndirectArguments), all Shared.
   metal::MetalBuffer tables, loadTables, staging, jobs, sources, grid;
+  metal::MetalBuffer borrowed;
+  [[nodiscard]] const metal::MetalBuffer &stageBuffer() const noexcept { return borrowed ? borrowed : staging; }
+  // Space for one lane of a draft block and any halted read-ahead tasks still
+  // writing other experts. Each task keeps at most one place.
+  [[nodiscard]] Places decodePlaces() const noexcept {
+    const auto count = routable(ops::kNarrowLaneRows) + kAheadReaders;
+    return geometry.metadataBytes || count >= stagingOf(geometry, shape).count
+               ? Places{}
+               : Places{geometry.placeBytes, static_cast<uint32_t>(count)};
+  }
+  void stopStaging() {
+    retireAhead();
+    plan.block = predictedBlock = kNoSlot;
+    borrowed = {};
+    places = stagingOf(geometry, shape);
+  }
   // A cycle's load's prediction of the next block's routes (addLoad): its
   // router's fp32 scores of this block's input, then each row's experts and
   // routing weights as the routing selects them (ops::MoE::addRoutes), for
@@ -745,7 +762,7 @@ const ExpertStore::Impl::Group &ExpertStore::Impl::addGroup(Reads &reads, uint32
 
 void ExpertStore::Impl::readPiece(const Group &group, const Piece &piece) const {
   const Run &run = group.runs[piece.z][piece.p];
-  const std::span<uint8_t> to{static_cast<uint8_t *>(staging.contents()) + run.at + piece.from, piece.to - piece.from};
+  const std::span<uint8_t> to{static_cast<uint8_t *>(stageBuffer().contents()) + run.at + piece.from, piece.to - piece.from};
   if (run.file) return run.file->readFile(run.offset + piece.from, to);
   const ProjectionLayout &projection = sizes[blocks[group.block].size].layout[piece.z];
   readRepackRows(blocks[group.block].experts.projections[piece.z],
@@ -1524,8 +1541,9 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
     tiles.push_back({part.buffers->scratch.tileDescriptors, part.buffers->scratch.tileCount});
   }
   const uint64_t routable = impl.routable(rows);
-  const bool singleRound = rows <= kCycleRows ||
-                           (use == LoadUse::Prefill && parts.size() == 1 && rows <= predictionRows(shape));
+  const bool singleRound = impl.borrowed ? routable + kAheadReaders <= impl.places.count
+                                         : rows <= kCycleRows || (use == LoadUse::Prefill && parts.size() == 1 &&
+                                                                  rows <= predictionRows(shape));
   const uint64_t perRound = singleRound ? impl.places.count : impl.places.count / 2;
   const uint32_t rounds = static_cast<uint32_t>((routable + perRound - 1) / perRound);
   // Predict from the next-input estimate where available, else from this block.
@@ -1564,8 +1582,8 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
           impl->load(block, use, rows, predicted, tiles, round, rounds, routed);
         },
         timed, gpu, startAhead, round ? std::function<void()>{} : beside,
-        {impl.tables, impl.loadTables, impl.staging, impl.jobs, impl.sources, impl.grid});
-    ops::MoE::addExpertLoad(graph, impl.staging, size.chunks, impl.jobs, impl.sources, size.load,
+        {impl.tables, impl.loadTables, impl.stageBuffer(), impl.jobs, impl.sources, impl.grid});
+    ops::MoE::addExpertLoad(graph, impl.stageBuffer(), size.chunks, impl.jobs, impl.sources, size.load,
                             static_cast<uint32_t>(std::min<uint64_t>(routable, impl.places.count)),
                             metal::IndirectGrid{impl.grid, 0});
   }
@@ -1599,14 +1617,22 @@ uint64_t ExpertStore::readBytes() const {
   return impl_->published.uses[0].readBytes + impl_->published.uses[1].readBytes;
 }
 
-void ExpertStore::deferStaging() {
+uint64_t ExpertStore::decodeStagingBytes() const noexcept { return impl_->decodePlaces().bytes(); }
+
+void ExpertStore::deferStaging(const metal::MetalBuffer &borrow) {
   std::lock_guard lock(impl_->mutex);
   Impl &impl = *impl_;
   // A trellis source keeps its signs and scales here across loads.
-  if (!impl.mayShrink() || impl.geometry.metadataBytes || !impl.staging.allocatedBytes()) return;
-  impl.retireAhead();
-  impl.plan.block = impl.predictedBlock = kNoSlot;
-  impl.backend.releaseMemory(impl.staging);
+  if (!impl.mayShrink() || impl.geometry.metadataBytes) return;
+  if (!impl.staging.allocatedBytes() && (borrow || !impl.borrowed)) return;
+  if (borrow && (!borrow.contents() || !decodeStagingBytes() || borrow.sizeBytes() < decodeStagingBytes()))
+    throw std::invalid_argument("the borrowed expert staging is too small or not writable");
+  impl.stopStaging();
+  if (impl.staging.allocatedBytes()) impl.backend.releaseMemory(impl.staging);
+  if (borrow) {
+    impl.borrowed = borrow;
+    impl.places = impl.decodePlaces();
+  }
   impl.countLive();
   impl.publish();
 }
@@ -1619,6 +1645,7 @@ void ExpertStore::restoreStaging() {
   std::lock_guard lock(impl_->mutex);
   if (!deferredStagingBytes()) return;
   impl_->backend.restoreMemory(impl_->staging);
+  impl_->stopStaging();
   impl_->countLive();
   impl_->publish();
 }
@@ -1631,8 +1658,7 @@ void ExpertStore::release() {
   if (impl.released) return;
   // A read-ahead in flight writes into the memory released below: its
   // readers end the pieces they took, and it is forgotten.
-  impl.retireAhead();
-  impl.ahead.block = impl.plan.block = impl.predictedBlock = kNoSlot;
+  impl.stopStaging();
   for (Impl::Block &block : impl.blocks) {
     std::ranges::fill(block.slot, kNoSlot);
     std::ranges::fill(block.reuse, Impl::Reuse{});

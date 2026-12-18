@@ -852,7 +852,10 @@ struct Runtime::Impl {
       throw std::invalid_argument(
           "model runtime resources do not match the loaded model");
     }
-    prefillArena = std::make_unique<PrefillArena>(backend, geometry, operators);
+    const auto *experts = model.expertStore();
+    prefillArena = std::make_unique<PrefillArena>(backend, geometry, operators,
+                                                   experts ? experts->decodeStagingBytes() : 0,
+                                                   alignUp(states.layout().cachedBytes()));
     decodeArena = std::make_unique<DecodeArena>(backend, geometry, operators);
     constexpr uint64_t tableBytes = uint64_t{kMaximumPageTableEntries} * sizeof(SplashKvPage);
     for (uint32_t lane = 0; lane < geometry.target.lanes; ++lane) {
@@ -1230,9 +1233,9 @@ struct Runtime::Impl {
                                   (experts ? experts->deferredStagingBytes() : 0);
     const auto restorePrefill = [&] {
       if (!prefillBytes) return;
+      if (experts) experts->restoreStaging();
       targetModel->restorePrefill();
       prefillArena->restore(backend, geometry);
-      if (experts) experts->restoreStaging();
     };
     if (request.images.empty())
       return laneAdmission(stateLane, states.tryActivateLane(stateLane, request.id, prefillBytes, restorePrefill));
@@ -3962,9 +3965,13 @@ void Runtime::releaseIdleMemory(double nowMilliseconds) {
   if ((s.geometry.streamedExperts || s.geometry.spilledKv) && !s.backend.commandInFlight() &&
       std::ranges::none_of(s.requests, prefilling)) {
     s.targetModel->deferPrefill();
-    const bool decoding = std::ranges::any_of(s.requests, [](const auto &pair) { return pair.second.resident; });
-    s.prefillArena->defer(s.backend, decoding);
-    if (auto *experts = s.model.expertStore(); !decoding && experts) experts->deferStaging();
+    const auto lanes = std::ranges::count_if(s.requests, [](const auto &pair) { return pair.second.resident; });
+    if (auto *experts = s.model.expertStore()) {
+      if (!lanes) experts->deferStaging();
+      else if (lanes == 1 && !experts->deferredStagingBytes() && s.prefillArena->decodeStaging())
+        experts->deferStaging(s.prefillArena->decodeStaging());
+    }
+    s.prefillArena->defer(s.backend, lanes != 0);
   }
   const auto &images = s.model.images;
   if (!images || !images->canDefer() || s.model.vision.files.empty()) return;

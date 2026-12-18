@@ -455,8 +455,8 @@ struct TargetArenaLayout final {
 // The target step tensors of a command (TargetRows), views of an arena's
 // allocation from `offset` on: a prompt's (the prefill arena's) or a decode
 // step's (the decode arena's, which runs between a prompt's passes).
-// A prompt keeps its transient phases in a second allocation so it can
-// lend those bytes to reply capture after dropping the carried rows.
+// A prompt may keep transient phases in a second allocation to lend
+// those bytes to reply capture after dropping the carried rows.
 // Tensors hold their rows in order, a decode step's lanes' packed as its
 // layout places them (DecodeArena::rows), and a group tensor chunk c's rows
 // from c times a chunk's bytes on.
@@ -599,7 +599,10 @@ struct PrefillArenaLayout;
 class PrefillArena final {
 public:
   PrefillArena(metal::MetalBackend &backend, const RuntimeGeometry &geometry,
-                const ops::ExecutionPlans &operators);
+                const ops::ExecutionPlans &operators, uint64_t stagingBytes = 0, uint64_t replyBytes = 0);
+  // Only when no prompt uses the arena. Separate from both reply slots
+  // and both frequency tables throughout decode.
+  [[nodiscard]] const metal::MetalBuffer &decodeStaging() const noexcept { return decodeStaging_; }
 
   // The carried rows, group cell and linear scratch end with the last
   // prompt. The inverse frequencies and space for a borrowed reply end
@@ -665,12 +668,12 @@ public:
     if (!chunkViews_[index].empty()) throw std::logic_error("a prefill group's tensor is bound by its chunk");
     return tensors_[index];
   }
-  // The transient workspace precedes the inverse frequency tables. Both
-  // reply slots must fit in it without changing the arena.
+  // Slots grow back from the end of the transient workspace, clear
+  // of both the expert reads at its start and the frequencies after it.
   [[nodiscard]] metal::MetalBuffer borrowTarget(metal::MetalBackend &backend, uint64_t bytes, uint32_t slot) const {
     if (!bytes || bytes > transientBytes_ / 2 || slot > 1)
       return {};
-    return backend.view(workspace_, slot * bytes, bytes);
+    return backend.view(workspace_, replyEnd_ - (2 - slot) * bytes, bytes);
   }
   [[nodiscard]] uint32_t chunks() const noexcept { return chunks_; }
   // A group's scratch cell (PrefillTensor::GroupCell), whose views are empty
@@ -688,7 +691,8 @@ public:
 private:
   uint32_t chunks_ = 1;
   uint64_t transientBytes_ = 0;
-  metal::MetalBuffer base_, workspace_;
+  uint64_t replyEnd_ = 0;
+  metal::MetalBuffer base_, workspace_, decodeStaging_;
   TargetArena target_;
   std::array<metal::MetalBuffer, prefillTensorCount> tensors_{};
   std::array<std::vector<metal::MetalBuffer>, prefillTensorCount> chunkViews_{};

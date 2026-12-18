@@ -188,25 +188,36 @@ std::array<uint64_t, prefillTensorCount> prefillTensorBytes(const RuntimeGeometr
   return result;
 }
 
-// A prompt's carried target rows and its own tensors are in one
-// allocation, except the two frequency tables that decode also reads.
-// Those follow the transient target phases in a second allocation, so
-// decode can still borrow that space to capture a reply under pressure.
+// The frequencies and transient phases share an allocation. With no
+// prompt in progress it can hold one lane's expert reads and still
+// leave room for two reply captures in the transient part.
 struct PrefillArenaLayout final {
   TargetRows rows;
   std::array<uint64_t, prefillTensorCount> sizes, offsets{};
-  uint64_t transient, baseBytes, workspaceBytes;
+  uint64_t transient, baseBytes, workspaceBytes, replyEnd, stagingBytes = 0;
+  bool wholeTarget = false;
 
   static bool inWorkspace(uint32_t index) {
     const auto tensor = static_cast<PrefillTensor>(index);
     return tensor == PrefillTensor::TargetInverseFrequencies || tensor == PrefillTensor::DraftInverseFrequencies;
   }
 
-  PrefillArenaLayout(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators)
+  PrefillArenaLayout(const RuntimeGeometry &geometry, const ops::ExecutionPlans &operators,
+                     uint64_t staging = 0, uint64_t reply = 0)
       : rows(prefillTargetRows(geometry, operators)), sizes(prefillTensorBytes(geometry, operators)) {
     const auto target = targetArenaLayout(geometry.target, rows);
-    baseBytes = target.carriedBytes;
-    workspaceBytes = transient = target.bytes - target.carriedBytes;
+    transient = target.bytes - target.carriedBytes;
+    const uint64_t replies = reply <= transient / 2 ? 2 * reply : 0;
+    // If the staging needs more space, keep the target rows with
+    // the workspace only when the exchange releases more memory.
+    if (staging <= transient - replies) stagingBytes = staging;
+    else if (staging <= target.bytes - replies && staging > target.carriedBytes) {
+      wholeTarget = true;
+      stagingBytes = staging;
+    }
+    baseBytes = wholeTarget ? 0 : target.carriedBytes;
+    workspaceBytes = replyEnd = target.bytes - baseBytes;
+    transient = std::min(transient, replyEnd - stagingBytes);
     for (uint32_t i = 0; i < sizes.size(); ++i) {
       uint64_t &cursor = inWorkspace(i) ? workspaceBytes : baseBytes;
       offsets[i] = cursor;
@@ -221,16 +232,19 @@ uint64_t prefillArenaBytes(const RuntimeGeometry &geometry, const ops::Execution
 }
 
 PrefillArena::PrefillArena(metal::MetalBackend &backend, const RuntimeGeometry &geometry,
-                           const ops::ExecutionPlans &operators)
-    : PrefillArena(backend, geometry, PrefillArenaLayout(geometry, operators)) {}
+                           const ops::ExecutionPlans &operators, uint64_t stagingBytes, uint64_t replyBytes)
+    : PrefillArena(backend, geometry, PrefillArenaLayout(geometry, operators, stagingBytes, replyBytes)) {}
 
 PrefillArena::PrefillArena(metal::MetalBackend &backend, const RuntimeGeometry &geometry,
                            const PrefillArenaLayout &layout)
-    : chunks_(geometry.prefillChunks), transientBytes_(layout.transient),
+    : chunks_(geometry.prefillChunks), transientBytes_(layout.transient), replyEnd_(layout.replyEnd),
       base_(backend.allocateBuffer(layout.baseBytes, metal::BufferStorage::Shared, "qwen-shared-prefill")),
       workspace_(backend.allocateBuffer(layout.workspaceBytes, metal::BufferStorage::Shared,
                                         "qwen-shared-prefill-workspace")),
-      target_(backend, base_, 0, geometry.target, layout.rows, workspace_) {
+      target_(backend, layout.wholeTarget ? workspace_ : base_, 0, geometry.target, layout.rows,
+              layout.wholeTarget ? metal::MetalBuffer{} : workspace_) {
+  if (layout.stagingBytes)
+    decodeStaging_ = backend.view(workspace_, 0, layout.stagingBytes);
   for (uint32_t i = 0; i < layout.sizes.size(); ++i) {
     if (!layout.sizes[i]) continue;
     const auto &base = layout.inWorkspace(i) ? workspace_ : base_;

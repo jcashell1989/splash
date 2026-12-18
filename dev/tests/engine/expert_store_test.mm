@@ -564,6 +564,15 @@ void streamedPredictions(MetalBackend &backend, const MoeShape &shape, const std
   growToCap(store);
   std::array<BlockMoeWeights, 2> streamed{m.weights, m.weights};
   for (uint32_t block = 0; block < 2; ++block) store.bind(block, streamed[block]);
+  const auto bytes = store.decodeStagingBytes();
+  constexpr uint64_t padding = 16384;
+  require(bytes && bytes < store.stats().stagingBytes, "no smaller staging for a single lane");
+  const auto memory = zeros(backend, bytes + 2 * padding, "expert-staging-test");
+  const auto borrowed = backend.view(memory, padding, bytes);
+  auto *guard = static_cast<uint8_t *>(memory.contents());
+  std::memset(guard, 0x56, memory.sizeBytes());
+  store.deferStaging(borrowed);
+  require(store.deferredStagingBytes() == store.stats().stagingBytes, "borrowed staging left full staging allocated");
   const StepPlan step = decodeStep(shape, 1, 1);
   Buffers a, b;
   freshRows(backend, a, shape);
@@ -584,7 +593,20 @@ void streamedPredictions(MetalBackend &backend, const MoeShape &shape, const std
   require(runWeights(backend, streamed[0], a, step) == first &&
               runWeights(backend, streamed[1], a, step) == first && store.stats().uses[1].read > before.read,
           "the load did not fetch an expert skipped by read-ahead");
-  printf("  skipped repeated incorrect predictions and loaded on demand ok\n");
+  // One full block, and more rows than the small buffer holds at
+  // once. A read-ahead may still be writing when the prompt takes
+  // the space back.
+  for (uint32_t lanes : {1u, 4u}) {
+    const auto wide = decodeStep(shape, lanes, 8);
+    const auto want = runWeights(backend, m.weights, a, wide);
+    require(runWeights(backend, streamed[0], a, wide) == want, "decode with borrowed staging changed expert output");
+  }
+  store.restoreStaging();
+  require(!store.deferredStagingBytes(), "a prompt did not get its staging back");
+  for (uint64_t i = 0; i < padding; ++i)
+    require(guard[i] == 0x56 && guard[padding + bytes + i] == 0x56, "a load wrote outside the borrowed staging");
+  pair();
+  printf("  skipped repeated incorrect predictions and loaded on demand with borrowed staging ok\n");
 }
 
 // A long prefill chunk's loads are recycled before the experts a decode step
