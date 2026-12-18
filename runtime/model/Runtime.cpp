@@ -1786,6 +1786,14 @@ struct Runtime::Impl {
     if (personaHook) {
       for (const uint32_t token : tokens) entry.personaPhase.observeToken(token);
     }
+    if (interoceptionHook && entry.interoception.inThink) {
+      for (const uint32_t token : tokens) {
+        if (token == kSamiraThinkEndTokenId) {
+          entry.interoception.inThink = false;
+          break;
+        }
+      }
+    }
     for (const uint32_t token : tokens) {
       if (!entry.thinking)
         break;

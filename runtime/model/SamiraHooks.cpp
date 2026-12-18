@@ -136,12 +136,12 @@ std::optional<float> PersonaSteeringHook::parseScaleText(std::string_view text,
     if (auto num = parseNumberToken(text)) return clampScale(*num);
     return std::nullopt;
   }
-  // Minimal JSON object parser for {"enabled": bool, "scale": number}.
-  auto findKeyValue = [&](std::string_view key) -> std::optional<std::string_view> {
-    std::string needle = "\"" + std::string(key) + "\"";
-    size_t pos = text.find(needle);
+  if (text.size() < 2 || text.back() != '}') return std::nullopt;
+  // Minimal allocation-free JSON object parser for {"enabled": bool, "scale": number}.
+  auto findKeyValue = [&](std::string_view quotedKey) -> std::optional<std::string_view> {
+    size_t pos = text.find(quotedKey);
     if (pos == std::string_view::npos) return std::nullopt;
-    pos += needle.size();
+    pos += quotedKey.size();
     while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t' ||
                                  text[pos] == '\r' || text[pos] == '\n'))
       ++pos;
@@ -154,20 +154,20 @@ std::optional<float> PersonaSteeringHook::parseScaleText(std::string_view text,
     while (end < text.size() && text[end] != ',' && text[end] != '}') ++end;
     return trimWhitespace(text.substr(pos, end - pos));
   };
-  if (auto enabled = findKeyValue("enabled")) {
+  if (auto enabled = findKeyValue("\"enabled\"")) {
     if (*enabled == "false") return 0.0f;
     if (*enabled != "true") return std::nullopt;
   }
-  if (auto scale = findKeyValue("scale")) {
+  if (auto scale = findKeyValue("\"scale\"")) {
     if (*scale == "null") {
-      if (auto enabled = findKeyValue("enabled"); enabled && *enabled == "true")
+      if (auto enabled = findKeyValue("\"enabled\""); enabled && *enabled == "true")
         return clampScale(defaultScale);
       return std::nullopt;
     }
     if (auto num = parseNumberToken(*scale)) return clampScale(*num);
     return std::nullopt;
   }
-  if (auto enabled = findKeyValue("enabled"); enabled && *enabled == "true") {
+  if (auto enabled = findKeyValue("\"enabled\""); enabled && *enabled == "true") {
     return clampScale(defaultScale);
   }
   return std::nullopt;

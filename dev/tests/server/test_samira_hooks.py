@@ -187,6 +187,11 @@ class SamiraHooksTests(unittest.TestCase):
         usage = metrics.usage_dict(res_intero, _Job())
         self.assertEqual(usage["interoception"], payload_dict)
 
+        class _NoThinkJob:
+            reasoning_tokens = 0
+
+        self.assertNotIn("interoception", metrics.usage_dict(res_intero, _NoThinkJob()))
+
 
 if __name__ == "__main__":
     unittest.main()

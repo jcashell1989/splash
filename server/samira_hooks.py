@@ -58,12 +58,17 @@ atexit.register(_cleanup_temp_files)
 def _write_secure_temp(prefix: str, payload: bytes) -> Path:
     fd, raw_path = tempfile.mkstemp(prefix=prefix, suffix=".bin")
     path = Path(raw_path)
+    fd_owned = True
     try:
         os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "wb") as fh:
+        fh = os.fdopen(fd, "wb")
+        fd_owned = False
+        with fh:
             fh.write(payload)
             fh.flush()
     except Exception:
+        if fd_owned:
+            os.close(fd)
         path.unlink(missing_ok=True)
         raise
     _TEMP_FILES.append(path)

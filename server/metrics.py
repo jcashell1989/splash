@@ -361,7 +361,7 @@ def usage_dict(result, job):
         },
         "completion_tokens_details": {"reasoning_tokens": job.reasoning_tokens},
     }
-    if result.interoception is not None:
+    if result.interoception is not None and job.reasoning_tokens > 0:
         usage["interoception"] = result.interoception
     return usage
 

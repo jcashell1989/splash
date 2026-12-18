@@ -3041,7 +3041,9 @@ void samiraHooksUnitTest(MetalBackend &backend) {
   check(s2.has_value() && *s2 == 0.0f, "parseScaleText honors enabled:false");
   check(s3.has_value() && std::abs(*s3 - 0.85f) < 1e-6f, "parseScaleText parses bare float");
   check(s4.has_value() && *s4 == 1.0f, "parseScaleText clamps scale to 1.0");
+  auto s6 = PersonaSteeringHook::parseScaleText("{\"scale\": 0", 0.5f);
   check(!s5.has_value(), "parseScaleText rejects garbage");
+  check(!s6.has_value(), "parseScaleText rejects truncated JSON");
 
   const std::filesystem::path tmpDir = std::filesystem::temp_directory_path();
   const std::filesystem::path smprPath = tmpDir / ("splash_test_smpr_" + std::to_string(getpid()) + ".bin");
