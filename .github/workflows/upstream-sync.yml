@@ -1,0 +1,205 @@
+name: Upstream sync & WorkMac update check
+
+on:
+  schedule:
+    # Daily morning check (15:00 UTC / 7-8 AM Pacific).
+    - cron: "0 15 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Analyze only without pushing main or creating/updating the sync PR
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  sync:
+    name: Sync upstream main & evaluate WorkMac update
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout custom branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: custom
+          fetch-depth: 0
+
+      - name: Fast-forward fork main mirror via GitHub merge-upstream API
+        id: sync_main
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          OUT="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/merge-upstream" -f branch=main 2>&1)"
+          RC=$?
+          set -e
+          echo "$OUT"
+          if [ "$RC" -ne 0 ]; then
+            echo "sync_error=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::merge-upstream failed (upstream may have modified .github/workflows/*). Run .github/scripts/fork-sync.sh sync on macmini to push main with workflow scope."
+          else
+            echo "sync_error=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Fetch origin and upstream refs and tags
+        run: |
+          git remote add upstream https://github.com/incoai/splash.git
+          git fetch origin main custom --tags
+          git fetch upstream main --tags
+
+      - name: Push new upstream semver tags reachable from origin/main
+        if: ${{ !inputs.dry_run && steps.sync_main.outputs.sync_error == 'false' }}
+        run: |
+          EXISTING_TAGS="$(git ls-remote --tags origin | awk '{print $2}' | sed 's#^refs/tags/##; s#\^{}$##' | sort -u)"
+          for tag in $(git tag --merged origin/main | grep -E '^v?[0-9]+\.[0-9]+(\.[0-9]+)?$' || true); do
+            if ! printf '%s\n' "$EXISTING_TAGS" | grep -Fxq "$tag"; then
+              if ! git push origin "refs/tags/${tag}"; then
+                echo "::warning::Failed to push upstream tag ${tag}; run .github/scripts/fork-sync.sh sync on macmini."
+              fi
+            fi
+          done
+
+      - name: Analyze upstream delta and WorkMac update verdict
+        id: analyze
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+          SYNC_ERROR: ${{ steps.sync_main.outputs.sync_error }}
+        run: |
+          if [ "$DRY_RUN" = "true" ] || [ "$SYNC_ERROR" = "true" ]; then
+            TARGET_REF="upstream/main"
+          else
+            TARGET_REF="origin/main"
+          fi
+          python3 .github/scripts/upstream_sync.py \
+            --repo . \
+            --custom-ref origin/custom \
+            --upstream-ref "$TARGET_REF" \
+            --upstream-repo incoai/splash \
+            --summary-file "$GITHUB_STEP_SUMMARY" \
+            --format json > /tmp/upstream_sync_report.json
+
+      - name: Open or update rolling sync PR (main -> custom)
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SYNC_ERROR: ${{ steps.sync_main.outputs.sync_error }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          report = json.load(open("/tmp/upstream_sync_report.json"))
+          repo = os.environ["GITHUB_REPOSITORY"]
+          sync_error = os.environ.get("SYNC_ERROR") == "true"
+
+          def gh(*args, check=True):
+              proc = subprocess.run(["gh", *args], text=True, capture_output=True)
+              if check and proc.returncode != 0:
+                  print(f"gh {' '.join(args)} failed (exit {proc.returncode}):", file=sys.stderr)
+                  if proc.stdout:
+                      print(proc.stdout, file=sys.stderr)
+                  if proc.stderr:
+                      print(proc.stderr, file=sys.stderr)
+                  raise subprocess.CalledProcessError(proc.returncode, proc.args, proc.stdout, proc.stderr)
+              return proc
+
+          if sync_error:
+              print(
+                  "Skipping PR creation/update because origin/main could not be fast-forwarded "
+                  "by GITHUB_TOKEN (likely upstream workflow edit). Sync main from macmini.",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          if report["commit_count"] == 0:
+              print("custom is already up to date with origin/main.")
+              sys.exit(0)
+
+          # Ensure labels exist idempotently.
+          label_colors = {
+              "upstream-sync": ("0e8a16", "Automated upstream incoai/splash sync"),
+              "upstream-release": ("1d76db", "Includes a new tagged Splash release"),
+              "workmac-update-recommended": ("d93f0b", "Recommended to rebuild for WorkMac"),
+              "merge-conflicts": ("fbca04", "Manual conflict resolution needed on macmini"),
+          }
+          for name, (color, desc) in label_colors.items():
+              gh("label", "create", name, "-R", repo, "--color", color, "--description", desc, "--force", check=False)
+
+          existing = json.loads(
+              gh(
+                  "pr", "list", "-R", repo,
+                  "--base", "custom", "--head", "main", "--state", "open",
+                  "--json", "number,url,labels",
+              ).stdout
+          )
+
+          title = report["pr_title"]
+          body = report["pr_body"]
+          desired_labels = set(report["pr_labels"])
+          body_path = "/tmp/sync_pr_body.md"
+          with open(body_path, "w", encoding="utf-8") as fh:
+              fh.write(body)
+
+          if existing:
+              pr_num = str(existing[0]["number"])
+              current_labels = {lbl["name"] for lbl in existing[0].get("labels", [])}
+              edit_cmd = ["pr", "edit", pr_num, "-R", repo, "--title", title, "--body-file", body_path]
+              for label in sorted(desired_labels - current_labels):
+                  edit_cmd.extend(["--add-label", label])
+              for stale in sorted((current_labels & set(label_colors)) - desired_labels):
+                  edit_cmd.extend(["--remove-label", stale])
+              gh(*edit_cmd)
+              print(f"Updated PR #{pr_num}: {existing[0]['url']}")
+          else:
+              create_cmd = [
+                  "pr", "create", "-R", repo,
+                  "--base", "custom",
+                  "--head", "main",
+                  "--title", title,
+                  "--body-file", body_path,
+              ]
+              for label in sorted(desired_labels):
+                  create_cmd.extend(["--label", label])
+              created = gh(*create_cmd)
+              pr_url = created.stdout.strip().splitlines()[-1]
+              pr_num = pr_url.rstrip("/").split("/")[-1]
+              print(f"Created PR #{pr_num}: {pr_url}")
+
+          # Notify once per new upstream release tag so Julian gets a clean alert when a release drops.
+          new_tags = report.get("new_tags") or []
+          if new_tags:
+              latest_tag = new_tags[0]
+              marker = f"<!-- release-notified: {latest_tag} -->"
+              comments_json = json.loads(
+                  gh("pr", "view", pr_num, "-R", repo, "--json", "comments").stdout
+              )
+              already = any(marker in (c.get("body") or "") for c in comments_json.get("comments", []))
+              if not already:
+                  verdict = report["verdict"]
+                  reasons = "\n".join(f"- {r}" for r in report["reasons"])
+                  comment = (
+                      f"{marker}\n"
+                      f"> *Automated upstream release alert from `.github/workflows/upstream-sync.yml` on Julian's behalf.*\n\n"
+                      f"New upstream release **Splash {latest_tag}** is available — WorkMac verdict: **{verdict}**.\n\n"
+                      f"{reasons}\n\n"
+                      f"Rebuild on `macmini` when ready:\n"
+                      f"```sh\n"
+                      f"cd /Users/julian/projects/splash && .github/scripts/fork-sync.sh build\n"
+                      f"```\n"
+                  )
+                  gh("pr", "comment", pr_num, "-R", repo, "--body", comment)
+                  print(f"Posted release notification comment for {latest_tag}")
+          PY
