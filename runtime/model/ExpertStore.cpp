@@ -36,11 +36,9 @@ namespace splash::model {
 namespace {
 
 constexpr uint32_t kNoSlot = UINT32_MAX;
-// The most bytes one read of a read-ahead reads (Impl::Piece), and the
-// readers that read ahead: what the round that stops a read-ahead waits for
-// is the pieces its readers took. Four readers of such pieces reach nearly
-// the SSD's full bandwidth, and a piece takes about 280 us, a quarter of
-// what it takes on eighteen.
+// A foreground load can wait for a predicted read already in flight.
+// Four readers approach the SSD's full bandwidth with about 280 us per
+// piece, a quarter of the time at eighteen readers.
 constexpr uint64_t kAheadPieceBytes = 512 << 10;
 constexpr unsigned kAheadReaders = 4;
 // A long prompt is likely to use the whole block. More readers and
@@ -327,10 +325,9 @@ struct ExpertStore::Impl {
       return chunkLayout.first(live) - chunkLayout.first(chunkLayout.floorChunks);
     }
   };
-  // Reuse follows the expert across eviction and compaction. In units
-  // of one pass over the blocks, each doubling of the recent count
-  // buys five more passes. In decode, discount a hit that followed
-  // a long gap. A long prompt starts a new history.
+  // Keep reuse history across eviction and compaction. Each doubling
+  // of one plus the recent count adds five passes over the blocks to
+  // the priority. A long gap reduces it. A long scan resets the count.
   struct Reuse final {
     double last = 0, count = 0, priority = 0;
     // How often an absent expert predicted for this block was routed.
@@ -839,7 +836,8 @@ void ExpertStore::Impl::stage(uint32_t index, uint32_t capacity, ExpertStoreStat
   // A different command may have taken over the staging. If a
   // halted reader per place could leave too few free for this round,
   // wait for those last pieces too before reusing their places.
-  const bool drain = std::min<size_t>(pending.size(), capacity) + kBlockReaders > places.count &&
+  constexpr unsigned mostReaders = std::max(kAheadReaders, kBlockReaders);
+  const bool drain = std::min<size_t>(pending.size(), capacity) + mostReaders > places.count &&
                      (ahead.block != index || shape.experts > places.count);
   const auto reading = [&](size_t piece) { return piece < batch->taken() && !batch->ended(piece); };
   for (size_t piece = 0, end = 0; batch && piece < aheadPieces.size(); piece = end) {
@@ -1648,9 +1646,11 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
     tiles.push_back({part.buffers->scratch.tileDescriptors, part.buffers->scratch.tileCount});
   }
   const uint64_t routable = impl.routable(rows);
+  const bool shortPrompt = use == LoadUse::Prefill && parts.size() == 1 && rows <= predictionRows(shape);
+  // A borrowed buffer must also hold the places that halted readers
+  // can still be writing into when a load starts.
   const bool singleRound = impl.borrowed ? routable + kAheadReaders <= impl.places.count
-                                         : rows <= kCycleRows || (use == LoadUse::Prefill && parts.size() == 1 &&
-                                                                  rows <= predictionRows(shape));
+                                         : rows <= kCycleRows || shortPrompt;
   const uint64_t perRound = singleRound ? impl.places.count : impl.places.count / 2;
   const uint32_t rounds = static_cast<uint32_t>((routable + perRound - 1) / perRound);
   // Predict from the next-input estimate where available, else from this block.

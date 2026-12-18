@@ -437,16 +437,49 @@ One lane can borrow the start of the workspace for SSD reads while
 two reply captures fit at the end, clear of the frequency tables.
 Where that needs some carried rows as well, the arena retains them only
 when the exchange saves memory. Wider steps can stage several rounds.
-The next prompt restores full staging before it writes to the arena.
-With no resident lane, both allocations go back. The expert store
-finishes outstanding reads before giving back either buffer and keeps
-its live slots. Sources with trellis signs and scales in the staging
-buffer keep it until a full release. The planned floor and cap still
-include staging. While it is absent the pool deducts the same amount
-from its live floor, cap and current bytes so that the same chunks remain
-reclaimable. Lane admission accounts for the missing allocations and
+The expert store drains outstanding reads before switching buffers.
+An automatic store at its cap can lend full staging to the slot cache
+when reads use the workspace. For a format with one floor chunk and
+one aligned elastic chunk, the constructor can map one more chunk of
+that stride into staging. The extra slots must fit there and within
+the format's expert count. Only the live chunks appear in the address
+table. Staging stays a single allocation even if several formats use it.
+
+The next prompt takes staging back before writing to the arena. With
+no resident lane both allocations go back. In either case compaction
+moves the experts that fit to dedicated chunks. Pressure can also
+take back the whole loan in one unit before any dedicated chunk.
+The pool excludes lent staging from its live floor. When staging is
+absent, the pool deducts it from the live floor, cap and current
+bytes. Sources with persistent trellis metadata keep staging until a
+full release. Lane admission accounts for missing allocations and
 restores the tables and zeroed counters before the next use, including
 a suspended request's replay.
+
+The arena layout follows the last reader of each buffer
+(`RuntimeArenas`, `Qwen4Steps`). The draft selector consumes its logits
+before the target layers run, and the target head writes its logits
+afterwards. Both use the target's transient storage. Qwen4 also shares
+this storage between the hyper-connection mixes, the PLE gate and block
+selection. The gate can overwrite the gathered embedding rows once both
+projections have read them. Prefill captures convolution history before
+the next mix, while verification keeps its history until commit or fold.
+The block lists survive until attention reads them.
+
+Each Qwen4 prompt chunk keeps its feed-forward output in the space used
+by its initial embeddings. The next mix can combine that branch with
+the streams across a command boundary. A PLE layer, loop adapter or draft
+capture that reads the streams first still gets a separate combine.
+For the 2048-wide loaded normalization kernel, each thread holds eight
+normalized values and finishes one injection dot product at a time.
+The order of products within each dot stays the same.
+
+`BlockIndexer::addSelect` fits more score rows in each batch for shorter
+histories. It rounds the stride to whole score tiles and leaves the
+selection bitmaps at their original stride. The sparse attention kernel
+builds the causal mask a block at a time. For a verification tree it
+keeps the prefix before the anchor and intersects the rest with the
+row's ancestors, including when the anchor falls inside a block.
 
 When the idle release passes without a request, the memory control between
 commands has the engine release the images' memory (`Engine::releaseIdleWeights`,
@@ -1183,6 +1216,13 @@ the storage rows also follow): every tile runs a fused projection's segments at 
 each as its own projection would (gguf-projection), so each tensor's columns are the bits of its
 own plan, in one dispatch where the tile fuses them.
 
+For plain Q8_0 projections on a 16-core Apple10 Pro, the BF16 prefill
+path uses one SIMD group per 64-row by 32-column tile
+(`gguf_prefill_q80_a_sg`) when the rows fill the tiles exactly. The
+kernel reads the same Q8_0 planes and writes the same BF16 values at
+each segment's offset. Partial tiles, fused epilogues and FP32 output
+keep their usual paths.
+
 Apple10's staged tile splits K across threadgroups, and runs a gate/up pair in one pass or two,
 by one wave law (`WaveLaw`, `runtime/ops/KernelSelection.cpp`), for decode steps and short
 prefill chunks alike: it takes the split (of at most eight partitions keeping 512 inputs each)
@@ -1291,6 +1331,13 @@ copy of its routed rows fewer an application (on the 32-core M5 Max, Inkling-2-M
 of 16 rows takes 1.2% less GPU time, 0.3% at one row). Merging the selection into the grouping's
 dispatch instead did not pay there: a dependent dispatch costs about 1.4 µs in a command, less than
 the merged kernel's added work.
+
+For a softmax with at most 32 selected experts, each SIMD lane can keep
+one winner and its unnormalized weight in registers. The lanes accumulate
+the denominator in rank order and write their own normalized weights
+(`moe_route_select_f32`). Wider selections and sigmoid routing keep
+the shared-memory path. The tie break and the route order are unchanged.
+
 For separate gate/up and down passes, the target arena lets the down
 projection replace the gathered input rows. On a streamed block the
 resident and loaded passes write disjoint sets of live rows. Chained
@@ -2735,6 +2782,11 @@ For softmax decode also skip a score below one third, the initial score
 of a single last-place winner. When the next block runs, update the
 estimates for every guess, including those skipped or still waiting.
 
+The SSD reads use up to four workers for predictions and twelve for a
+long prompt's whole block. When foreground reads finish, the last batch
+wakes waiting workers only if another batch still has unclaimed pieces.
+A halted batch can remain in the queue without having work to give out.
+
 **Expert reuse** (`ExpertStore::Impl::route`). All experts of a load
 that are already resident are pinned before the load claims slots for
 its misses. At capacity, decode samples up to 512 consecutive slots
@@ -2749,7 +2801,10 @@ each expert's count is weighted by its share of routes, up to a full
 hit at four times the uniform mean. A long scan (at least three routes
 per expert on average) starts fresh counts for the experts it touches
 and uses `SlotRecycler`'s scan order. The recycler also selects a victim
-if the sample was entirely pinned. No prediction can change the experts
+if the sample was entirely pinned. Replacing a freed frequent slot with
+a recent entry can put the recent list and its eviction history over
+their joint capacity. In that case the recycler drops the oldest entry
+from the history. No prediction can change the experts
 a row runs, their weights or the order of its sum.
 
 **Store floor and regrowth** (`expertFloorShare` in

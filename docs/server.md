@@ -423,10 +423,12 @@ The engine plans the context from the budget alone. The automatic expert
 store starts at its floor. Before Ready and between commands the memory
 ledger lets it grow as the host allows ([streamed experts](#streamed-experts)).
 Reserved chunks missing at startup count in
-`memory_plan.budget.host_held_back_bytes`. Where KV can spill, the store can
-also borrow up to 1/32 of the memory limit from idle spill and vision
-memory (512 MiB at `--max-memory 16G`).
-This leaves the context, resident KV capacity and spill limits unchanged.
+`memory_plan.budget.host_held_back_bytes`. Where KV can spill, the plan
+can lend up to 1/32 of the memory limit from idle spill and vision
+memory (512 MiB at `--max-memory 16G`). Rounding the floor and cap
+independently can add a few more slots. The loan leaves the context,
+resident KV capacity and spill limits unchanged.
+
 The automatic SSD cache gives up its state staging where that alone
 would stream a part, unless the target's KV spills to it. A size of
 `--expert-memory` or `--ple-memory` sets its store exactly, charged among the
@@ -440,11 +442,11 @@ weights' formats. They grow to hold prefill groups for streamed experts
 and a step's staged rows for a streamed table. Before any weights load,
 the engine reads the file headers to determine the projection formats.
 It refuses a model whose floors exceed the budget at that point. Otherwise
-it loads the weights once (`Weights loaded in N s.`), with the stores the
-plan gives. If the SSD cache later turns off or its KV file cannot open,
-the engine reloads the weights
-when it must remove borrowed chunks or change the floor. The automatic
-store then keeps 85% of its reserved slots, at least its minimum.
+it loads the weights (`Weights loaded in N s.`) with the planned stores.
+If the SSD cache later turns off or its KV file cannot open, the engine
+reloads the weights when it must remove borrowed chunks or change the
+floor. The automatic store then keeps 85% of its reserved slots, at
+least its minimum.
 
 A block-sparse target serves the window where its floors hold a request of
 that length and the SSD cache has room for its KV, and otherwise the longest
@@ -698,22 +700,23 @@ context (`--expert-memory auto`, the default,
 such as `--expert-memory 16G`, its routed experts stay in their files on the
 SSD, and a store holds as many of them as fit (`ExpertStore`,
 `runtime/model/ExpertStore.hpp`): the weights shrink by the routed experts'
-bytes. The plan counts the store's reservation in
-`target_weights_bytes` and `host_held_back_bytes`. Under auto the store
-starts at its floor. When KV can spill to the SSD cache, the floor holds the
-whole reservation. Extra chunks can borrow from the spill floor less its
-tables and Index runway, and from the idle vision tower's reservation.
-The combined loan is at most 1/32 of the memory limit. Without spill the
-floor holds 85% of the reserved slots. The store returns chunks down to
-its floor as needed ([memory and context](#memory-and-context)). With `--expert-memory SIZE`
-the store is exactly SIZE bytes, its slots, staging and tables, rounded to
-whole slots and chunks, which startup says where they differ: its cap and
-its floor both, so it neither grows nor gives memory back, and the context
-and KV take the rest of the budget. A SIZE below every expert
-streams them even where memory holds them all. A store holds at least a
-layer's experts of each format mix and every expert of a layer whose mix no
-other layer shares; the engine refuses a SIZE below that, and `--expert-memory
-off` loads every expert, as a SIZE that holds them all does.
+bytes. The plan accounts for the reserved store in `target_weights_bytes`
+and `host_held_back_bytes`. Under auto the store starts at its floor.
+When KV can spill to the SSD cache, the floor holds the whole reservation.
+Extra chunks can borrow the unused part of the spill floor and the idle
+vision tower's reservation. The spill tables and Index runway stay
+resident. The plan limits the loan to 1/32 of the memory limit before rounding.
+Without spill the floor holds 85% of the reserved slots, subject to the
+minimum and chunk rounding.
+
+An explicit `--expert-memory SIZE` fixes both floor and cap, including
+staging and tables. Startup reports any rounding to whole slots and
+chunks. With this setting the store keeps a fixed number of expert
+slots and the context and KV take the rest of the budget. A SIZE below
+the cost of all experts forces streaming. The minimum holds at least
+one layer of each format mix and all experts of any layer whose mix no
+other layer shares. The engine refuses a SIZE below that minimum.
+`--expert-memory off` or a SIZE that holds every expert loads them all.
 
 - With streamed experts, the server validates the vision tower at startup
   and releases its weights before warmup. The first image that needs
@@ -723,21 +726,21 @@ off` loads every expert, as a SIZE that holds them all does.
   their memory between commands. Cached embeddings can still serve a
   repeated image. A new image reloads the tower. Text-only requests
   leave it unloaded, including after a full idle release.
-- Each MoE layer of a command loads the experts its rows route that are not
-  resident: after the layer's routing, a host step of the command claims
-  slots for them, recycled by adaptive replacement (ARC: the experts decode
-  steps route again stay while the others pass through). Long prompt
-  chunks recycle first. In shorter prompts with more routes than experts,
-  the store gives experts routed below the block average the same treatment.
-  SSD readers load the missing experts into staging. A repack kernel
-  writes them into their slots before the expert passes run. A load of at
-  most 32 rows takes one round. When staging already holds a full block,
-  a single prompt chunk can also use one round until it reaches three
-  routes per expert on average (96 tokens on Qwen4-35B-A3B). Other loads
-  stage half the places per round while the readers fill the other half.
-  The kernels use a table to find each
-  expert's slot and chunk, so resident and streamed experts run the same
-  kernels.
+- After routing, a host step pins the resident experts the layer needs
+  and claims slots for the others. Decode protects frequent, recent hits
+  and experts in blocks due soon. Short prompts recycle cold slots in the
+  most distant blocks first. Broad scans use the adaptive replacement
+  cache (ARC). For prompts with more routes than experts, those routed
+  fewer than twice the block average receive the scan treatment. See
+  [expert reuse](internals.md#memory-rules) for the ranking.
+- SSD readers fetch missing experts into staging. A repack kernel writes
+  them into their slots. With full staging a load of up to 32 rows takes
+  one round. When staging holds a full block, a single prompt chunk can
+  also use one round below three routes per expert on average (fewer
+  than 96 tokens on Qwen4-35B-A3B). Larger loads stage half the places
+  per round while the readers fill the other half. The kernels find
+  slots and chunks through a table, so resident and streamed experts
+  run the same kernels.
 - For ordinary block weights, grouping puts the tiles of resident experts
   first and those a load brings last (their slot-table entry is marked absent). Every
   command's expert passes over the resident ones and the shared expert, each
@@ -780,14 +783,13 @@ off` loads every expert, as a SIZE that holds them all does.
   as the engine builds the command. After each block's last repack one
   more host step uses the whole staging buffer to read the next block's
   missing experts. Those reads use up to twelve readers with 1 MiB pieces.
-  A load takes the read-ahead over without
-  waiting for its reads of experts it does not route, and a read ahead of an
-  expert no load routes may fail without failing anything. A decode step
-  loads and predicts only the experts its lanes' rows route, none of a row of
-  no lane ([Drafts](models.md#drafts)); the selector writes those rows before
-  the step's load.
-- Experts of one format share their slots, held in chunks, each a buffer of
-  its own of at most the device's largest buffer (`maxBufferLength`). One
+  A load normally waits only for reads of experts it needs. It also
+  waits for outstanding writes when reusing their places would otherwise
+  race a reader. A failed prediction is retried on demand if the expert
+  is needed. Rows outside the active lanes never trigger reads
+  ([Drafts](models.md#drafts)).
+- Experts of one format share their slots. A dedicated chunk has its own
+  buffer of at most the device's largest size (`maxBufferLength`). One
   chunk holds each format's floor, which under auto covers all reserved
   slots when KV can spill and otherwise 85%, or every slot of the store
   `--expert-memory SIZE` sizes;
@@ -827,67 +829,62 @@ off` loads every expert, as a SIZE that holds them all does.
 - A load checks its files unchanged after it read them. A read is tried once
   more when it fails. A load that fails (a routed expert cannot be read, or
   a file was written) fails its command, and every later load fails too.
-- The chunks above the floor are elastic. Where a request in service needs
-  memory the engine's limit refuses, the engine takes what can go in one
-  fixed order ([admission and eviction](internals.md#admission-and-eviction)):
-  cached prefixes nothing in use holds that leave memory at once, by the
-  cache's order; the caches the model rebuilds; the cached prefixes that
-  first need a copy on the SSD cache, whose writes it waits for rather than
-  take what follows; borrowed expert chunks; on a target whose KV can stay
-  on the SSD cache, the memory of [spilling requests](#kv-on-the-ssd)'
-  pages of its priority or a
-  lower one, then that request's own spill; then the store's last chunk, one
-  at a time; and only then anything in use. Starts and optional work may
-  reclaim borrowed chunks where they may reclaim model caches. A host short
-  of its 1 GiB margin can also reclaim them. A macOS warning alone takes
-  nothing. A chunk given back keeps its experts that fit. They move to
-  free slots below it, the experts the
-  slots' recycling would recycle first evicted to make room, and later steps
-  read the evicted ones from the SSD again. Under macOS's critical pressure the
-  engine gives the Mac, each second, the 1 GiB margin and what requests the host
-  refused wait for, in the same order, every spilling request's pages and store
-  chunks above the floor among them, never the store below its floor.
-- Between commands, the store tries to take one chunk back, one it gave back
-  or started without,
-  its slots empty, once 30 s have passed since its last try and since a
-  request's claim last went unmet or took a chunk, a prefill between its
-  passes, a spilling request's pages, its own spill or something in use (a
-  request the cache served does not count), as long as no request waits for
-  memory and the weights are not released. The chunk takes memory `--max-memory`
-  leaves free, which needs normal pressure and 1 GiB to spare beyond the chunk;
-  a borrowed chunk grows only into that free memory. For a reserved chunk
-  that needs more room the engine evicts cached prefixes that leave memory at
-  once, only when they cover it, never one in use, the prefix the newest
-  conversation resumes from or those that requests waiting to start would resume
-  from. A chunk such prefixes pay for whole comes back under macOS's warning too
-  while the host keeps its margin. A prefix that would first need a copy on the
-  SSD cache stays; the engine copies such prefixes ahead for what the chunk
-  lacked, so a later try finds them free to go. A store a burst shrank thus
-  comes back a chunk per 30 s once requests stop going short, even when the
-  burst's KV, cached, fills the room. Each chunk given back or taken back logs a
-  line (`Expert store gave back`, `Expert store took back`). Elasticity serves
-  concurrency, the prefix cache and the rest of the Mac; the advertised context
-  stays fixed throughout.
+- Chunks above the floor are elastic. Under the engine's limit, a request
+  in service can first reclaim unused prefixes, rebuildable caches and
+  prefixes the engine can write to SSD. The engine takes borrowed expert
+  chunks before it spills pages for requests of equal or lower priority
+  or for the request itself. It can then reclaim reserved chunks above
+  the floor. The exact order depends on the claim and whether it can wait
+  for writes ([admission and eviction](internals.md#admission-and-eviction)).
+  Starts and optional work can reclaim borrowed chunks when they can
+  reclaim model caches. A host short of its 1 GiB margin can reclaim
+  them too. A macOS warning alone takes nothing. Under critical pressure,
+  the engine tries once a second to recover the host margin and the
+  memory requests are waiting for, down to the store's floor.
+  Before freeing a chunk the store moves experts that still fit into
+  lower slots. Later steps read any evicted experts they need from SSD.
+- After startup, each growth attempt adds at most one empty chunk.
+  The engine waits 30 seconds after the last attempt or costly reclaim
+  and defers growth while a request is short of memory or the weights
+  are released. Borrowed chunks grow only into free room after allowing
+  for projected lane growth and the host margin. A reserved chunk can
+  also use space freed by evicting unused prefixes. The cache protects
+  the latest conversation and prefixes needed by waiting requests.
+  Startup and the control pass log chunk changes (`Expert store gave
+  back`, `Expert store took back`). The advertised context stays fixed.
+- After prefill, the control pass returns prompt scratch that no resident
+  prompt still uses. During single-lane decode the engine can lend part of
+  the shared workspace to SSD reads, leaving room for two reply captures.
+  Wider steps can take extra rounds in this smaller space.
+- If all dedicated chunks are live and the layout fits, an automatic
+  store can use the full staging buffer for extra expert slots during
+  single-lane decode. Memory pressure can take this buffer back first.
+  Otherwise the engine releases it as soon as reads move to the shared
+  workspace. A new prompt takes staging back from any temporary slots
+  or restores it through the lane's admission check.
 - When no lane is active, the store returns its SSD staging buffer
-  between commands. It keeps the resident experts. A source with persistent
-  trellis metadata keeps the buffer too. The next lane reserves any missing
-  staging along with its prompt memory. A full idle release also returns
-  the live chunks. The next request restores the floor and staging, and the
-  elastic chunks can return one at a time
+  between commands. Experts that fit in dedicated chunks stay resident.
+  Sources with persistent trellis metadata keep the buffer. The next
+  lane reserves any missing staging along with its prompt memory.
+  A full idle release also returns the live chunks. The next request
+  restores the floor and staging. Elastic chunks can return one at a time
   ([Weight loading](internals.md#weight-loading)).
 - `/status` reports the store under `streamed_experts`: its bytes at its cap
   and at its floor (`cap_bytes`, `floor_bytes`, counted as `--expert-memory`
   counts them), its live chunks and those at the cap (`chunks`,
   `cap_chunks`), the chunks it gave back and took back (`shrinks`,
   `regrows`), its live chunks' bytes (`arena_bytes`) and currently allocated
-  staging bytes (`staging_bytes`), its
-  live slots (the live chunks, bytes and slots are zero while the store is
-  released), its experts and those resident;
-  per use (`prefill`, `decode`) its loads, the distinct experts they routed,
-  those read and of them those read ahead, the experts read ahead whole, the
-  hit rate, the bytes read and the host steps' round trips, one per round
-  (`host_steps`: `pickup_ms`, `work_ms`, `resume_ms`); and the `failure` that
-  stopped it.
+  staging bytes (`staging_bytes`). The cap includes possible staging
+  chunks. Slots in staging count toward live chunks and slots, with
+  their memory counted only under staging. Staging falls to zero when
+  the engine returns the buffer. The live chunks, bytes and slots fall
+  to zero during full release. Status also reports the slot count, total
+  experts and resident experts. For each use
+  (`prefill`, `decode`), it records loads, distinct experts routed,
+  experts read on demand or ahead of time, hit rate and bytes read.
+  Each staging round reports one host step under `host_steps`
+  (`pickup_ms`, `work_ms`, `resume_ms`). If the store stopped on an
+  error, `failure` gives the reason.
 
 ### KV cache precision
 

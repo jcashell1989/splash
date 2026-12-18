@@ -88,7 +88,7 @@ public:
   void deferLast(std::string_view component);
   [[nodiscard]] uint64_t deferredBytes() const noexcept;
   [[nodiscard]] bool canDefer() const noexcept { return last_ == Last::Resident; }
-  // Called inside the first user's allocation admission, between commands.
+  // Restore as part of admitting the first request that needs an encode.
   void restoreDeferred();
   // What every image's file records the sources hold.
   [[nodiscard]] const std::string &contentIdentity() const noexcept { return contentIdentity_; }

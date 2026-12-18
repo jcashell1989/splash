@@ -20,27 +20,24 @@
 // tables name alone. The kernels reach the chunks through their GPU
 // addresses, which the backend writes per dispatch and declares resident
 // once per encoder (metal::AddressTable); each chunk an encoder makes
-// resident costs GPU time, so they are few. A size of several blocks
-// streams: its slots are recycled across blocks. A miss samples unpinned
-// slots, favoring reuse in upcoming blocks. Short prompts favor the next
-// blocks first, decode discounts reuse by distance. Adaptive replacement
-// in SlotRecycler handles long prompt scans and a sample with no
-// candidate. A size of one
-// block (a layer whose experts take formats no other layer's do, as a
-// dynamic quantization leaves some) holds every one of its experts, in its
-// floor chunk alone: they are read when the store is built or restored, and
-// nothing loads them again.
+// resident costs GPU time, so they are few. Blocks of the same size
+// share slots. On a miss, short prompts protect the next blocks first.
+// Decode weighs each sampled slot's recent reuse and distance to the
+// next visit. SlotRecycler handles long scans and fully pinned samples.
+// A size used by just one block keeps every expert in its floor chunk.
+// The store reads them once at construction or after a full release.
 //
 // A streamed block's load runs after its steps' grouping (ops::
 // MoeExpertStream), in rounds: each a host step of the command, which claims
 // a slot for each routed expert that is not resident (in the first round),
 // never one of an expert the same load routes, and reads the rows of some
 // of them into places of the store's staging, then a repack
-// (moe_expert_load) of those places into their slots. A load of at most 32
-// rows takes one round over every place. So does a prompt chunk before
-// the long-chunk scan if staging holds the whole block. Other loads
-// stage half the places per round, leaving the other half free
-// for the read-ahead below while the GPU repacks. A run of consecutive
+// (moe_expert_load) of those places into their slots. With full staging,
+// loads of up to 32 rows take one round. So do single prompt chunks below
+// the long-scan threshold if staging holds the whole block. One decoding
+// lane can borrow a smaller buffer and use more rounds for wider steps.
+// Multiple rounds use half the places each so the next round can read
+// into the other half while the GPU repacks. A run of consecutive
 // experts' rows that a file stores as they are is read straight from it
 // (F_NOCACHE without the buffer cache): its bytes widened to whole pages, into
 // places that start on a page, and the repack starts from the rows' offset
