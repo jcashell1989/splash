@@ -655,7 +655,8 @@ void checkDecodeArenaPages(const model::LoadedModel &loaded) {
 // arena, whose context reaches sharded block selection (past 128K tokens),
 // holds its selection scratch: 131,104 B a row, 8.4 MB at four lanes' 64 rows;
 // its decode and prefill arenas each hold its mix norms' dot parts and
-// counters (ops::HyperNormScratch), a page each.
+// counters (ops::HyperNormScratch), a page each. Transient mixes and
+// block selection share a workspace in the prefill buffer.
 void checkArenasHoldTheirLanes(const char *name, const model::LoadedModel &loaded, std::array<uint64_t, 2> decode,
                                std::array<uint64_t, 3> prefill) {
   const model::StreamedParts parts = model::StreamedParts::loaded(loaded);
@@ -1186,7 +1187,7 @@ int main() {
     checkArenasHoldTheirLanes("Qwen3.6-35B-A3B", loadedModel<model::Qwen3_6MoeWeights>(), {270'221'312, 263'602'176},
                               {320'421'888, 307'544'064, 307'380'224});
     checkArenasHoldTheirLanes("Qwen3.8-Flash-Next", loadedModel<model::Qwen4ExpWeights>(),
-                              {405'078'016, 397'148'160}, {815'497'216, 799'113'216, 799'113'216});
+                              {381'337'600, 373'407'744}, {709'443'584, 693'059'584, 693'059'584});
     checkArenasHoldTheirLanes("Inkling-2-Mini", loadedModel<model::Inkling2LoopWeights>(),
                               {183'189'504, 179'863'552}, {598'278'144, 590'446'592, 590'233'600});
     checkShardedSelectionScratch();
