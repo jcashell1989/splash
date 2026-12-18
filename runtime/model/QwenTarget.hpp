@@ -565,7 +565,7 @@ public:
   // history alone, as a capture's GDN scans and QSA pending keys run the
   // kernels of every prefill (Runtime::warmupPrefill creates its pipelines).
   virtual void addInsideCapture(metal::CommandGraph &graph, metal::MetalBuffer auxiliaryIn,
-                                metal::MetalBuffer captured) const;
+                                metal::MetalBuffer captured, const metal::MetalBuffer &layerScratch) const;
   // Writes the inputs the target makes on the CPU of batch lane `lane`'s
   // verify rows, those from `position` on of `request`, before the cycle's
   // commands are encoded. `path`, the tokens of the lane's verify path from

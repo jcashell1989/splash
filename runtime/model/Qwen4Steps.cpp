@@ -89,7 +89,7 @@ uint32_t priorCount(const QwenTargetGeometry &g) { return g.pleNgram - 1; }
 // residual streams and injection weights, which a layer's combine reads after
 // the group's load of the layer's experts (QwenTarget::addPrefill), and the
 // inputs the CPU writes before the command runs.
-enum class Phase { Fixed, Gate, Mix, Ple, Select };
+enum class Phase { Fixed, Gate, Mix, PleValue, PleInput, PleOutput, Select };
 struct Tensor final {
   metal::MetalBuffer Qwen4Scratch::*field;
   uint64_t rowBytes;
@@ -123,10 +123,13 @@ std::vector<Tensor> tensors(const QwenTargetGeometry &g, uint64_t pleRowBytes, b
       {&Qwen4Scratch::normCounters, 0, ops::HyperNormScratch::kCountersBytes, false},
       {&Qwen4Scratch::zeros, bytesFor<uint16_t>(g.hiddenSize), 0, false},
       {&Qwen4Scratch::pleIndices, bytesFor<uint32_t>(g.pleHeads()), 0, true},
-      {&Qwen4Scratch::pleRows, bytesFor<uint16_t>(g.pleWidth()), 0, false, Phase::Ple},
-      {&Qwen4Scratch::pleValue, bytesFor<uint16_t>(g.hiddenSize), 0, false, Phase::Ple},
-      {&Qwen4Scratch::pleGated, bytesFor<float>(g.streamWidth()), 0, false, Phase::Ple},
-      {&Qwen4Scratch::pleConvolution, bytesFor<uint16_t>(g.streamWidth()), 0, false},
+      {&Qwen4Scratch::pleRows, bytesFor<uint16_t>(g.pleWidth()), 0, false, Phase::PleInput},
+      {&Qwen4Scratch::pleValue, bytesFor<uint16_t>(g.hiddenSize), 0, false, Phase::PleValue},
+      {&Qwen4Scratch::pleGated, bytesFor<float>(g.streamWidth()), 0, false, Phase::PleOutput},
+      // A verify step still needs these rows for commit or fold after
+      // the last layer. Prefill captures history before the next mix.
+      {&Qwen4Scratch::pleConvolution, bytesFor<uint16_t>(g.streamWidth()), 0, false,
+       decode ? Phase::Fixed : Phase::PleOutput},
       {&Qwen4Scratch::indexerQuery, bytesFor<float>(kIndexWidth), 0, false, Phase::Select},
       {&Qwen4Scratch::indexerKey, bytesFor<float>(BLOCK_INDEXER_DIMENSION), 0, false, Phase::Select},
       {&Qwen4Scratch::qsaQueries, bytesFor<uint16_t>(kIndexWidth), 0, false, Phase::Select},
@@ -177,7 +180,7 @@ uint64_t bytesOf(const Tensor &tensor, uint64_t rows) noexcept { return tensor.r
 
 // Mixes and the PLE gate finish before the indexer starts. The
 // attention consumes the block lists before the next mix. Keep anything
-// needed later (notably the PLE convolution history and verify keys), all
+// needed later (notably the verify step's PLE history and keys), all
 // CPU inputs and the zero-initialized buffers out of this shared region.
 // Mix and selection use the arena's transient layer scratch. The
 // lists survive into attention, so they stay in the fixed allocation.
@@ -190,11 +193,13 @@ uint64_t place(std::vector<Tensor> &ts, uint32_t rows, uint32_t chunks, uint64_t
     }
     return cursor;
   };
-  // PLE writes its key to gate and consumes it in the embedding
-  // gate. The mix starts only after the convolution. Both need
-  // gate, but their other intermediates can use the same space.
+  // The PLE projections read the gathered rows before the gate
+  // writes its two outputs. Keep the key and value through the gate.
+  // The mix reuses their space after the convolution and any captures.
   const uint64_t gate = placePhase(Phase::Gate);
-  workspace = std::max({placePhase(Phase::Mix, gate), placePhase(Phase::Ple, gate), placePhase(Phase::Select)});
+  const uint64_t ple = placePhase(Phase::PleValue, gate);
+  workspace = std::max({placePhase(Phase::Mix, gate), placePhase(Phase::PleInput, ple),
+                        placePhase(Phase::PleOutput, ple), placePhase(Phase::Select)});
   return placePhase(Phase::Fixed);
 }
 

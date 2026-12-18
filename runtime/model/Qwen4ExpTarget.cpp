@@ -499,8 +499,9 @@ void Qwen4ExpTarget::addCaptureHistory(metal::CommandGraph &graph, const Qwen4Sc
 }
 
 void Qwen4ExpTarget::addInsideCapture(metal::CommandGraph &graph, metal::MetalBuffer auxiliaryIn,
-                                      metal::MetalBuffer captured) const {
-  addCaptureHistory(graph, steps_.prefillScratch(0), 0, std::move(auxiliaryIn), {.row = 1, .auxiliary = captured});
+                                      metal::MetalBuffer captured, const metal::MetalBuffer &layerScratch) const {
+  addCaptureHistory(graph, steps_.prefillScratch(0, layerScratch), 0, std::move(auxiliaryIn),
+                    {.row = 1, .auxiliary = captured});
 }
 
 void Qwen4ExpTarget::prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request,

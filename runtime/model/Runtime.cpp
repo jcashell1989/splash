@@ -2249,7 +2249,8 @@ struct Runtime::Impl {
   // running them (Runtime::warmupPrefill).
   void prepareInsideCapture(uint32_t lane) const {
     CommandGraph graph;
-    targetModel->addInsideCapture(graph, states.current(lane).auxiliary, states.next(lane).auxiliary);
+    targetModel->addInsideCapture(graph, states.current(lane).auxiliary, states.next(lane).auxiliary,
+                                   prefillArena->target().get(TargetTensor::LayerScratch, 0));
     states.addCodecPreparation(graph, lane);
     if (!graph.dispatches().empty()) backend.preparePipelines(graph.dispatches());
   }

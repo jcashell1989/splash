@@ -37,7 +37,7 @@ public:
                                                            const kv::PageStorage &kv, SpilledKvReads &spilled,
                                                            QwenPrefillLayers layers, ops::AneFfn *aneFfn) override;
   void addInsideCapture(metal::CommandGraph &graph, metal::MetalBuffer auxiliaryIn,
-                        metal::MetalBuffer captured) const override;
+                        metal::MetalBuffer captured, const metal::MetalBuffer &layerScratch) const override;
   void prepareVerifyLane(uint32_t lane, uint64_t position, const QwenTargetRequest &request,
                          std::span<const uint32_t> path) override;
   void startVerifyReads() override;

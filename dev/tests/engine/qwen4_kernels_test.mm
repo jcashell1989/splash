@@ -2304,16 +2304,20 @@ void qsaScratchCoversWindow(MetalBackend &backend) {
         check(!separate(s->gate, s->indexerQuery) && separate(s->qsaScores, s->qsaMask) &&
                   !separate(s->normalized, s->pleRows) && separate(s->normalized, s->gate) &&
                   separate(s->pleRows, s->gate) && separate(s->pleValue, s->gate) &&
-                  separate(s->gate, s->pleGated) && separate(s->pleConvolution, s->qsaScores) &&
-                  separate(s->pleConvolution, s->normalized) && separate(s->qsaKeys, s->pleGated),
-              "QSA reuses mix scratch and preserves convolution and key history");
+                  separate(s->pleRows, s->pleValue) && !separate(s->pleRows, s->pleGated) &&
+                  separate(s->gate, s->pleGated) && separate(s->pleValue, s->pleGated) &&
+                  separate(s->gate, s->pleConvolution) && separate(s->pleValue, s->pleConvolution) &&
+                  separate(s->pleGated, s->pleConvolution) && separate(s->qsaKeys, s->pleGated),
+              "PLE reuses the gathered rows after projecting disjoint keys and values");
       }
       for (const auto &[step, layer] : {std::pair{prefill, prefillLayer}, std::pair{verify, decodeLayer}})
         check(!separate(step.gate, layer) && !separate(step.qsaScores, layer) &&
                   separate(step.qsaLists, layer) && separate(step.qsaListCounts, layer) &&
-                  separate(step.qsaKeys, layer) && separate(step.pleConvolution, layer) &&
+                  separate(step.qsaKeys, layer) &&
                   separate(step.streams, layer) && separate(step.zeros, layer) && separate(step.normCounters, layer),
               "the layer workspace preserves the lists for attention and the step's history");
+      check(!separate(prefill.pleConvolution, prefillLayer) && separate(verify.pleConvolution, decodeLayer),
+            "only verify keeps PLE convolution inputs through the last layer");
       if (!nativeScores) nativeScores = scores;
       const std::string name = std::string(family) + "'s " + std::to_string(window) + "-token window";
       check(geometry.contextTokens() == window && selects(prefill, kChunk, {window - kChunk}) &&
