@@ -1193,6 +1193,7 @@ void ExpertStore::Impl::forgetRepack() {
 
 void ExpertStore::Impl::countLive() {
   counters.chunks = counters.arenaBytes = counters.slots = counters.liveBytes = 0;
+  counters.deferredStagingBytes = !staging.allocatedBytes() ? staging.sizeBytes() : 0;
   if (released) return;
   for (const Size &size : sizes) {
     const uint32_t live = size.chunks.liveChunks();
@@ -1200,7 +1201,7 @@ void ExpertStore::Impl::countLive() {
     for (uint32_t chunk = 0; chunk < live; ++chunk) counters.arenaBytes += size.buffers[chunk].sizeBytes();
     counters.slots += size.chunkLayout.first(live);
   }
-  counters.liveBytes = fixedBytes + counters.arenaBytes;
+  counters.liveBytes = fixedBytes - counters.deferredStagingBytes + counters.arenaBytes;
 }
 
 // Leaves a copy of the counters and the failure for stats(), with what the
@@ -1598,6 +1599,30 @@ uint64_t ExpertStore::readBytes() const {
   return impl_->published.uses[0].readBytes + impl_->published.uses[1].readBytes;
 }
 
+void ExpertStore::deferStaging() {
+  std::lock_guard lock(impl_->mutex);
+  Impl &impl = *impl_;
+  // A trellis source keeps its signs and scales here across loads.
+  if (!impl.mayShrink() || impl.geometry.metadataBytes || !impl.staging.allocatedBytes()) return;
+  impl.retireAhead();
+  impl.plan.block = impl.predictedBlock = kNoSlot;
+  impl.backend.releaseMemory(impl.staging);
+  impl.countLive();
+  impl.publish();
+}
+
+uint64_t ExpertStore::deferredStagingBytes() const noexcept {
+  return !impl_->released && !impl_->staging.allocatedBytes() ? impl_->staging.sizeBytes() : 0;
+}
+
+void ExpertStore::restoreStaging() {
+  std::lock_guard lock(impl_->mutex);
+  if (!deferredStagingBytes()) return;
+  impl_->backend.restoreMemory(impl_->staging);
+  impl_->countLive();
+  impl_->publish();
+}
+
 bool ExpertStore::released() const noexcept { return impl_->released; }
 
 void ExpertStore::release() {
@@ -1623,7 +1648,7 @@ void ExpertStore::release() {
     size.hand = 0;
     size.recycling.reset();
   }
-  impl.backend.releaseMemory(impl.staging);
+  if (impl.staging.allocatedBytes()) impl.backend.releaseMemory(impl.staging);
   impl.forgetRepack();
   impl.counters.resident = 0;
   impl.released = true;

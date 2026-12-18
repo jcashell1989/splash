@@ -866,15 +866,19 @@ off` loads every expert, as a SIZE that holds them all does.
   line (`Expert store gave back`, `Expert store took back`). Elasticity serves
   concurrency, the prefix cache and the rest of the Mac; the advertised context
   stays fixed throughout.
-- The store's live chunks and staging are released while idle with the
-  weights and restored with them: its floor and staging, as the request
-  waiting needs them; its elastic chunks come back afterwards as above, a
-  chunk at a time ([Weight loading](internals.md#weight-loading)).
+- When no lane is active, the store returns its SSD staging buffer
+  between commands. It keeps the resident experts. A source with persistent
+  trellis metadata keeps the buffer too. The next lane reserves any missing
+  staging along with its prompt memory. A full idle release also returns
+  the live chunks. The next request restores the floor and staging, and the
+  elastic chunks can return one at a time
+  ([Weight loading](internals.md#weight-loading)).
 - `/status` reports the store under `streamed_experts`: its bytes at its cap
   and at its floor (`cap_bytes`, `floor_bytes`, counted as `--expert-memory`
   counts them), its live chunks and those at the cap (`chunks`,
   `cap_chunks`), the chunks it gave back and took back (`shrinks`,
-  `regrows`), its live chunks' bytes (`arena_bytes`) and staging bytes, its
+  `regrows`), its live chunks' bytes (`arena_bytes`) and currently allocated
+  staging bytes (`staging_bytes`), its
   live slots (the live chunks, bytes and slots are zero while the store is
   released), its experts and those resident;
   per use (`prefill`, `decode`) its loads, the distinct experts they routed,

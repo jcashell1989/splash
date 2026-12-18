@@ -44,9 +44,9 @@ public:
   [[nodiscard]] PoolState state() const override {
     const ExpertStoreStats stats = store_.stats();
     return {.name = "experts",
-            .floorBytes = stats.liveBytes ? stats.floorBytes : 0,
+            .floorBytes = stats.liveBytes ? stats.floorBytes - stats.deferredStagingBytes : 0,
             .currentBytes = stats.liveBytes,
-            .capBytes = stats.capBytes,
+            .capBytes = stats.capBytes - stats.deferredStagingBytes,
             .releaseUnitBytes = stats.releaseUnitBytes,
             .releaseUnits = stats.releaseUnits,
             .growUnitBytes = stats.growUnitBytes,
@@ -54,7 +54,8 @@ public:
   }
   uint64_t release(uint64_t bytes) override {
     const ExpertStoreStats stats = store_.stats();
-    if (stats.liveBytes && bytes >= stats.liveBytes - stats.floorBytes) return store_.releaseToFloor();
+    if (stats.liveBytes && bytes >= stats.liveBytes - (stats.floorBytes - stats.deferredStagingBytes))
+      return store_.releaseToFloor();
     return releaseUnits(bytes, [this] { return store_.releaseAboveFloor(); });
   }
   metal::AllocationResult grow(const metal::AllocationAdmission &admit) override {

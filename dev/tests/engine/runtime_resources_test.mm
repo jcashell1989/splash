@@ -2279,7 +2279,8 @@ void testLedgerAccountsSumToTheBackend(const RuntimeResourcesConfig &config) {
 // host's rule for growth leaves: on a roomy host to its cap, one logged
 // decision a chunk, and on a host whose spare memory keeps less than the
 // margin beyond the spare reserve not at all. The first control pass after
-// Ready gives nothing back. The starts ask for 98,304 tokens of context, KV
+// Ready returns the idle staging but keeps every slot. The starts ask for
+// 98,304 tokens of context, KV
 // of two extents, of which the engine at Ready holds the runway's one: the
 // store's growth does not rest on the memory Metal holds beside the
 // backend's buffers.
@@ -2305,8 +2306,13 @@ void testStartupGrowsByTheHostRule(const RuntimeResourcesConfig &config) {
                 " bytes, " + std::to_string(experts ? experts->grows : 0) + " grows, " + std::to_string(logged) +
                 " logged, " + std::to_string(memory.headroomBytes) + " bytes of headroom");
     static_cast<void>(roomy->controlPass(MemoryPressure::Normal));
-    require(roomy->resources().streamedExpertStats()->liveBytes == grown.liveBytes,
-            "the first control pass after Ready gave back what the start grew");
+    const auto idle = *roomy->resources().streamedExpertStats();
+    require(idle.liveBytes + grown.stagingBytes == grown.liveBytes && idle.deferredStagingBytes == grown.stagingBytes &&
+                idle.arenaBytes == grown.arenaBytes && idle.slots == grown.slots && idle.chunks == grown.chunks &&
+                idle.resident == grown.resident && idle.shrinks == grown.shrinks,
+            "the first control pass after Ready did not retain the arena and return just the staging: " +
+                std::to_string(idle.liveBytes) + " live, " + std::to_string(idle.deferredStagingBytes) +
+                " deferred of " + std::to_string(grown.liveBytes) + " bytes");
   }
   RuntimeResourcesConfig bounded = config;
   const uint64_t spareReserve =
@@ -2712,11 +2718,14 @@ void testSpilledRuntimeBoundary(const char *metallibPath) {
   runtime->releaseIdleMemory(0);
   runtime->releaseIdleMemory(1);
   const uint64_t released = allocated - resources->backend().refreshMemoryStats().allocatedBytes;
-  require(ready && !prefill() && released == ready,
-          "an idle streamed model did not return both prefill allocations");
+  const auto *experts = context.model.expertStore();
+  const uint64_t stagingBytes = experts ? experts->deferredStagingBytes() : 0;
+  require(ready && !prefill() && released == ready + stagingBytes && (!experts || stagingBytes),
+          "an idle streamed model did not return the prompt and staging allocations");
   runtime->beginColdRequest(request, 0);
   runtime->releaseIdleMemory(2);
-  require(prefill() == ready, "a lane started or waited for prefill without the target scratch");
+  require(prefill() == ready && (!experts || !experts->deferredStagingBytes()),
+          "a lane started or waited for prefill without the target scratch or staging");
   for (size_t index = 0; index < placed.size(); ++index) {
     const auto &[need, pool] = needs[index];
     const uint64_t shortfall = shortfallOf(need);
@@ -2752,7 +2761,7 @@ void testSpilledRuntimeBoundary(const char *metallibPath) {
   runtime->end(request.id);
   require(!staging.state().currentBytes, "the staging stayed once every request it was reserved for left");
   runtime->releaseIdleMemory(3);
-  require(prefill() == ready - released, "a suspended request pinned prefill memory");
+  require(!prefill(), "a suspended request pinned prefill memory");
   request.id = 912;
   require(runtime->resume(request).granted() && prefill() == ready,
           "a suspended prompt resumed without restoring the target scratch");

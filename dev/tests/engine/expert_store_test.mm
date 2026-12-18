@@ -1469,6 +1469,23 @@ int streamedPool(MetalBackend &backend, const MoeShape &shape, const std::filesy
   splash::model::PoolState state = requireState("at the cap");
   if (state.growUnitBytes || !state.releaseUnitBytes) fail("at the cap grows or has no unit to give back");
   ExpertStoreStats before = store.stats();
+  // Dropping only the staging preserves the slots and the number
+  // of bytes a shrink can return. A full release may follow either state.
+  const uint64_t allocated = backend.refreshMemoryStats().allocatedBytes;
+  store.deferStaging();
+  store.deferStaging();
+  const auto idle = pool.state();
+  if (!before.stagingBytes || store.deferredStagingBytes() != before.stagingBytes ||
+      backend.refreshMemoryStats().allocatedBytes + before.stagingBytes != allocated ||
+      idle.floorBytes + before.stagingBytes != state.floorBytes ||
+      idle.currentBytes + before.stagingBytes != state.currentBytes || idle.releaseUnitBytes != state.releaseUnitBytes ||
+      store.stats().resident != before.resident || store.released())
+    fail("returning the staging changed the live slots or miscounted the floor");
+  store.restoreStaging();
+  store.restoreStaging();
+  if (store.deferredStagingBytes() || backend.refreshMemoryStats().allocatedBytes != allocated ||
+      pool.state().currentBytes != state.currentBytes || store.stats().resident != before.resident)
+    fail("restoring only the staging lost slots or memory");
   uint64_t given = 0;
   const std::string logged = splash::test::capturedStderr([&] { given = pool.release(1); });
   ExpertStoreStats after = store.stats();
@@ -1495,6 +1512,7 @@ int streamedPool(MetalBackend &backend, const MoeShape &shape, const std::filesy
   if (!pool.grow(splash::test::admitAll) || pool.state().currentBytes != state.currentBytes + state.growUnitBytes)
     fail("a granted grow did not take the unit it named");
   // Released, it holds nothing.
+  store.deferStaging();
   store.release();
   if (pool.state().currentBytes || pool.state().floorBytes || pool.state().releaseUnitBytes ||
       pool.state().growUnitBytes || pool.release(UINT64_MAX))

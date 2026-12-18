@@ -67,8 +67,10 @@
 // finishes any missing or failed reads of the experts it routes. A failed
 // read of an expert it does not route does not fail the load.
 //
-// The live chunks and the staging are memory the engine gives back while
-// idle (model::WeightMemory): released, every slot is free. A restore takes
+// Between requests the engine can return the staging alone and retain
+// every live slot. Trellis sources keep scales and signs in that space,
+// so only a full release can return theirs. On a full idle release
+// (model::WeightMemory) every slot is free. A restore takes
 // the floor chunks and the staging back in one part, as memory the next
 // request needs; the elastic chunks stay released for growTowardCap() to take
 // back as memory allows. It reads the experts of the sizes of one block
@@ -85,12 +87,14 @@
 // bind() set and which chunks are live, which changes between commands; the
 // loads on the backend's host-step thread, one at a time (metal::EventStep);
 // the reads of a read-ahead on the readers, until the next load, a release
-// or the store's end stops them; release(), restore(), releaseAboveFloor(),
-// releaseToFloor() and growTowardCap() on the engine thread while no command
+// or the store's end stops them; release(), restore(), deferStaging(),
+// restoreStaging(), releaseAboveFloor(), releaseToFloor() and
+// growTowardCap() on the engine thread while no command
 // is in flight (model::WeightMemory), so never beside a load, under the
 // store's mutex, which orders them against a read-ahead's start; a
-// read-ahead writes the staging alone, so they let it run on; released() on
-// the engine thread and stats() on any. Neither of those two waits for a
+// read-ahead writes the staging alone, so chunk resizes let it run on.
+// released() and deferredStagingBytes() run on the engine thread and
+// stats() on any. None of those three queries waits for a
 // load: a status query never waits behind a command's reads.
 //
 // Shrinks and growth (releaseAboveFloor(), releaseToFloor(), growTowardCap())
@@ -195,6 +199,11 @@ public:
   // reads are what it moved between its submission and its completion.
   // Any thread; never waits for a load.
   [[nodiscard]] uint64_t readBytes() const;
+  // With no request using the store, its SSD scratch can go back
+  // without evicting a slot. Restore it under the next lane's admission.
+  void deferStaging();
+  [[nodiscard]] uint64_t deferredStagingBytes() const noexcept;
+  void restoreStaging();
   // The live chunks and the staging, while no command is in flight;
   // restore() takes the floor chunks and the staging back in one part under
   // `admit`, leaves the elastic chunks to growTowardCap(), and reads the

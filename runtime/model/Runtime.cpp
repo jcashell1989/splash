@@ -1225,11 +1225,14 @@ struct Runtime::Impl {
   // counts the rows it shares as reuses, each once.
   StateAdmission activate(const ModelRequest &request, uint32_t stateLane,
                           std::vector<ImageState> &images) {
-    const uint64_t prefillBytes = targetModel->deferredPrefillBytes() + prefillArena->deferredBytes();
+    ExpertStore *experts = model.expertStore();
+    const uint64_t prefillBytes = targetModel->deferredPrefillBytes() + prefillArena->deferredBytes() +
+                                  (experts ? experts->deferredStagingBytes() : 0);
     const auto restorePrefill = [&] {
       if (!prefillBytes) return;
       targetModel->restorePrefill();
       prefillArena->restore(backend, geometry);
+      if (experts) experts->restoreStaging();
     };
     if (request.images.empty())
       return laneAdmission(stateLane, states.tryActivateLane(stateLane, request.id, prefillBytes, restorePrefill));
@@ -3960,6 +3963,7 @@ void Runtime::releaseIdleMemory(double nowMilliseconds) {
     s.targetModel->deferPrefill();
     const bool decoding = std::ranges::any_of(s.requests, [](const auto &pair) { return pair.second.resident; });
     s.prefillArena->defer(s.backend, decoding);
+    if (auto *experts = s.model.expertStore(); !decoding && experts) experts->deferStaging();
   }
   const auto &images = s.model.images;
   if (!images || !images->canDefer() || s.model.vision.files.empty()) return;
