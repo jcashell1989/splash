@@ -453,8 +453,10 @@ int streamedExperts(MetalBackend &backend, const MoeShape &shape, const std::fil
     // chunks' first blocks read the second's ahead, and the first blocks of
     // shorter steps predict it. At 256 experts and top 8, 95 and 96
     // prompt rows straddle the single-round and long-scan boundary.
-    // Both decode blocks read the same rows and use the same router.
-    // The first predicts the second's routes exactly and reads them ahead.
+    // Both decode blocks use the same router. For two lanes, give
+    // the first block a separate prediction input: the second block's
+    // rows, different from its own. It must predict those routes exactly
+    // and still produce the resident output for its own rows.
     const StepPlan plans[] = {decodeStep(shape, 1), decodeStep(shape, 4), prefillStep(shape, 27),
                               prefillStep(shape, kMaximumRows), decodeStep(shape, 3), prefillStep(shape, 9),
                               shortLanesStep(shape), decodeStep(shape, 2), prefillStep(shape, 64),
@@ -466,6 +468,15 @@ int streamedExperts(MetalBackend &backend, const MoeShape &shape, const std::fil
         const bool prefill = !step.lanes;
         rounds[prefill ? 0 : 1] += loadSteps(shape, step.plan.rows(), block == 0, prefill);
         if (block == 0 || prefill) freshRows(backend, b, shape);
+        b.moe.predictionInput = {};
+        if (step.lanes == 2) {
+          if (block == 0) {
+            b.moe.predictionInput = b.moe.residual;
+          } else {
+            std::swap(b.input, b.residual);
+            std::swap(b.moe.input, b.moe.residual);
+          }
+        }
         const std::string label = formats + (prefill ? " prefill rows=" : " decode rows=") +
                                   std::to_string(step.plan.rows()) + " block " + std::to_string(block);
         const std::vector<uint16_t> want = runWeights(backend, m.weights, b, step);

@@ -56,10 +56,11 @@
 // reads all of its codes: GPTQ's, AWQ's), most likely first: the load's experts
 // of its next round, or after a single round the next block's experts
 // that are likely routed and not resident, those the next block's router
-// picks from the rows this block's input routes (the rows change little from
-// block to block), by their summed routing weights. A long chunk (rows * topK
-// >= 3 * experts) routes nearly every expert of the next block: one more host
-// step after its last repack reads them ahead into the whole staging, while
+// picks from this block's input or an estimate of the next block's input
+// (Qwen4ExpTarget), by their summed routing weights. Predictions affect
+// only reads: the true router always decides which experts run. A long
+// chunk (rows * topK >= 3 * experts) routes nearly every expert of the next
+// block. One more host step after its last repack reads them all ahead while
 // the GPU runs this block's experts and the next block's mixing. The next
 // round stops the read-ahead and takes over the experts it routes where they
 // are, reading what the readers had not (or failed to: a read ahead of an

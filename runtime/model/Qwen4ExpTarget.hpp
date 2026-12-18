@@ -97,18 +97,20 @@ private:
   void addPrefillExperts(PrefillStep &step, uint32_t index) const;
   [[nodiscard]] metal::MetalBuffer addPrefillEnd(PrefillStep &step) const;
 
+  enum class Mix { Plain, Combine, Predict };
   // A step's mix of the streams through `hyper` into `output` and, when it
-  // injects, the injection weights into the step's scratch; with `combines`,
-  // its norm first adds the block output before it (the step's branch, by the
-  // injection weights before it) into the streams. Its projections read the
+  // injects, the injection weights into the step's scratch. Combine first
+  // adds the previous branch into the streams by its injection weights.
+  // Predict leaves both streams and injection weights intact for the
+  // current FFN's combine. The projections read the
   // tables its norm and low step write as their plans take them, its down
   // projection applying the low step itself where it can, and with `next`,
   // the projection that reads `output` first takes the table the mix writes
   // (the returned input).
   ops::PreparedInput addMix(PrefillStep &step, const Qwen4HyperWeights &hyper, metal::MetalBuffer output,
-                            bool combines, const ops::Projection *next = nullptr) const;
+                            Mix mix, const ops::Projection *next = nullptr) const;
   // Whether layer application `index`'s FFN output joins the streams in the
-  // norm of the mix after it (addMix's `combines`), as a mixer's always does,
+  // norm of the mix after it (Mix::Combine), as a mixer's always does,
   // within one layer range (or ending at the last layer). The next
   // application's PLE or loop and the draft's stream mean read the streams
   // before that mix, so their layers still combine on their own.

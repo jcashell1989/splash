@@ -1,6 +1,7 @@
 #include "model/Qwen4ExpTarget.hpp"
 
 #include "metal/abi/BlockIndexer.h"
+#include "model/ExpertStore.hpp"
 #include "model/Qwen4Exp.hpp"
 #include "model/RuntimeArenas.hpp"
 #include "model/SparseRowStore.hpp"
@@ -178,14 +179,15 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
 }
 
 ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWeights &hyper,
-                                          metal::MetalBuffer output, bool combines,
+                                          metal::MetalBuffer output, Mix mix,
                                           const ops::Projection *next) const {
   const Qwen4Scratch &h = step.scratch;
   const ops::LinearScratch scratch = step.buffers.linearScratch;
   const ops::Linear &linear = this->linear(step);
   const ops::HyperShape hs = hyperShape(geometry_);
-  ops::HyperConnection::addNorm(step.graph, h.streams, hyper.norm, hyper.inject, h.normalized, h.weights, hs,
-                                step.rows, combines ? h.branch : metal::MetalBuffer{},
+  const auto inject = mix == Mix::Predict ? metal::MetalBuffer{} : hyper.inject;
+  ops::HyperConnection::addNorm(step.graph, h.streams, hyper.norm, inject, h.normalized, h.weights, hs,
+                                step.rows, mix == Mix::Combine ? h.branch : metal::MetalBuffer{},
                                 {h.normPartials, h.normCounters}, operators_.hyperNormGroupRows(step.rows));
   // The down projection's plan runs the low step as its epilogue where its
   // tile takes it and the up projection reads the low rows plain: the low
@@ -280,8 +282,8 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
   }
   std::visit(
       [&](const auto &mixer) {
-        const ops::PreparedInput input = addMix(step, layer.mixerHyper, b.normalized,
-                                                index && defersCombine(step, index - 1), &mixer.inputProjection);
+        const Mix mix = index && defersCombine(step, index - 1) ? Mix::Combine : Mix::Plain;
+        const ops::PreparedInput input = addMix(step, layer.mixerHyper, b.normalized, mix, &mixer.inputProjection);
         // A family whose drafts read the next layer's mix (draftReadsNextMix)
         // captures the previous layer's id from the rows this mix wrote,
         // which its plain and table layouts both write.
@@ -293,7 +295,18 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
                           step.decode ? addDecodeQsa(step, *layer.indexer) : addPrefillQsa(step, *layer.indexer));
       },
       layer.mixer);
-  addMix(step, layer.ffnHyper, b.normalized, true);
+  addMix(step, layer.ffnHyper, b.normalized, Mix::Combine);
+  step.ffn.predictionInput = {};
+  if (step.decode && layer.ffn.stream && rows <= ExpertStore::cycleRows() && index + 1 < applications_.size()) {
+    const auto &next = *applications_[index + 1];
+    if (next.ffn.stream == layer.ffn.stream && next.ffn.streamBlock == layer.ffn.streamBlock + 1) {
+      // Estimate the next FFN's input by applying its mix to the streams
+      // we have now. The current mix has consumed the branch. The SSD
+      // prediction reads it before this FFN writes its output there.
+      addMix(step, next.ffnHyper, h.branch, Mix::Predict);
+      step.ffn.predictionInput = h.branch;
+    }
+  }
   ops::MoE::addRouting(step.graph, step.ffn, layer.ffn, *step.moe);
 }
 
@@ -390,16 +403,16 @@ void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const 
 // A decode step's head reads every row of the final mix, which takes the
 // table the head's plan reads where it runs in one pass (addHead).
 metal::MetalBuffer Qwen4ExpTarget::addPrefillEnd(PrefillStep &step) const {
-  const bool combines = defersCombine(step, geometry_.layers - 1);
+  const Mix mix = defersCombine(step, geometry_.layers - 1) ? Mix::Combine : Mix::Plain;
   if (const QwenTargetDecodeBuffers *d = step.decode) {
     const ops::Projection *head = step.rows <= ops::kMaximumDecodeTileRows ? &vocabularyProjection() : nullptr;
     addHead(step.graph, linear(step), d->finalHidden, d->logits, step.rows, step.buffers.linearScratch,
-            addMix(step, weights_.finalHyper, d->finalHidden, combines, head));
+            addMix(step, weights_.finalHyper, d->finalHidden, mix, head));
     return d->finalHidden;
   }
   // All chunks have finished their last expert pass. Each holds its
   // own normalized rows, now free to carry its output to the head.
-  addMix(step, weights_.finalHyper, step.buffers.normalized, combines);
+  addMix(step, weights_.finalHyper, step.buffers.normalized, mix);
   return step.buffers.normalized;
 }
 

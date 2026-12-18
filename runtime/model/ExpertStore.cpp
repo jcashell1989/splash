@@ -1499,7 +1499,7 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
                            (use == LoadUse::Prefill && parts.size() == 1 && rows <= predictionRows(shape));
   const uint64_t perRound = singleRound ? impl.places.count : impl.places.count / 2;
   const uint32_t rounds = static_cast<uint32_t>((routable + perRound - 1) / perRound);
-  // Predict the next block's routes from this block's input.
+  // Predict from the next-input estimate where available, else from this block.
   const bool predicted = singleRound && block + 1 < impl.blocks.size() && impl.streams(block + 1);
   Impl::RoutedRows routed;
   if (predicted) {
@@ -1508,7 +1508,8 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
     const ops::MoeBuffers &step = *parts.front().buffers;
     routed = {step.lanes, step.laneRows};
     const Impl::Block &next = impl.blocks[block + 1];
-    ops::MoE::addRoutes(graph, step.input, next.router, next.scalarGate, next.selectionBias, impl.predictionScores,
+    const auto &input = step.predictionInput ? step.predictionInput : step.input;
+    ops::MoE::addRoutes(graph, input, next.router, next.scalarGate, next.selectionBias, impl.predictionScores,
                         impl.predictionRoutes, impl.predictionWeights, rows, shape,
                         parts.front().plan->configuration().ggufRouterTile);
   }
