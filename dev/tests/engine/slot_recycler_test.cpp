@@ -152,6 +152,20 @@ void countsItsGhosts() {
   require(scans.ghosts() == 0, "a scan's claims left ghosts");
 }
 
+// Freeing a frequent slot for an explicit eviction lets another
+// recent key enter. The oldest recent ghost must give it room.
+void replacesFreedFrequentSlot() {
+  SlotRecycler slots(2);
+  const uint32_t frequent = slots.claim(10, 1, false);
+  slots.touch(frequent, 2, false);
+  static_cast<void>(slots.claim(11, 3, false));
+  static_cast<void>(slots.claim(12, 4, false));
+  require(slots.ghosts() == 1, "the recent key left no ghost");
+  slots.free(frequent);
+  require(slots.claim(13, 5, false) == frequent && !slots.ghosts(),
+          "a freed frequent slot overfilled the recent list and its ghosts");
+}
+
 void resizes() {
   SlotRecycler slots(4);
   for (uint64_t key = 0; key < 4; ++key) static_cast<void>(slots.claim(key, 1, false));
@@ -393,6 +407,7 @@ int main() {
     freeSlotsFirst();
     findsWhatItHolds();
     countsItsGhosts();
+    replacesFreedFrequentSlot();
     resizes();
     compactsInRecencyOrder();
     compactsAtTheTarget();
