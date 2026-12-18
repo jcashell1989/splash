@@ -2529,7 +2529,8 @@ take is skipped, not a stop:
 4. Cached units that need a write: the state the idle staging buffer writes,
    whose RAM frees at once, for any claim; what frees only once its write
    lands, for a claim that can wait.
-5. The command between its passes; then the Spill lanes' pages whose
+5. Expert chunks borrowed from the spill floor, then the command
+   between its passes, then the Spill lanes' pages whose
    copies landed, released to the index form, each costing its lane the
    reads of the blocks it releases, the lowest-ranked lane first, and for a
    claim that waits those whose copies land
@@ -2679,14 +2680,14 @@ target's up to 64K. A larger budget therefore never serves a shorter context
 
 **Store floor and regrowth** (`expertFloorShare` in
 `runtime/engine/StreamedMemoryPlan.hpp`, `MemoryLedger::grow`). The expert
-store's floor is the whole store where the run can spill (a block-sparse
-target with an SSD cache that takes writes), else 0.85 of its slots;
-`--expert-memory` sets it exactly. The stores are sized before the start
-knows whether the run spills; a store above its smallest size laid out for a
-spill the final plan does not make loads again at 0.85, while one at its
-smallest size is all its floor at either share (`keepsFloor` in
-`runtime/engine/RuntimeResources.mm`). No claim takes the store below its
-floor.
+store's floor covers its reservation where the run can spill, otherwise
+0.85 of the reserved slots. An explicit `--expert-memory` size sets both
+floor and cap. An automatic store can borrow the spill floor less the table
+and Index runway bytes (`KvSpillPlan::heldBytes`). These extra chunks
+grow only into free space after lane demand. Claims that can take rebuilt
+pools can reclaim them before forcing active KV to spill. If the SSD tier
+fails to open, the engine removes the loan and recomputes the floor before
+serving. No claim takes the store below its floor.
 After the host's pass a pool grows one unit, an elastic store chunk of about
 1 GiB, once 30 s have passed since its last try and since a request's claim went
 unmet or took a pool unit above a floor, the pass command, a release, a
@@ -3095,17 +3096,15 @@ rows, against 4.0K at twice the limit.
 
 ### Expert store and regrowth
 
-A run that can spill gets memory back from its KV instead, while each chunk
-the store gives up costs expert reads from the SSD for the rest of the run:
-hence its floor ([above](#memory-rules)). The store starts at its floor,
-whatever the host holds; before the engine is ready the ledger grows it into
-the room the host leaves by the host's rule for growth
-(`MemoryGovernor::growToTargets`), its cap the limit's, and the chunks above
-what it grew stay in the plan, so the context does not move.
+The store starts at its floor. Before Ready the ledger grows it into
+the room the host leaves (`MemoryGovernor::growToTargets`). A run that
+can spill may use extra chunks while the spill floor is idle
+([above](#memory-rules)). These chunks never displace cached prefixes or
+cause writes to fund growth.
 
 Regrowth waits for a quiet period because a chunk regrown sooner would go back
 to the next claim, and each cycle costs its refill and compaction; on 35B such
-retakes came 1-29 s apart. A try that falls short asks a temporary SSD cache
+retakes came 1-29 s apart. A reserved chunk that falls short asks the SSD cache
 to copy ahead what it lacked ([disk tier](#disk-tier)), so that a later try
 finds that cache free to go. A store a burst shrank so comes back a chunk per
 30 s once requests stop going short, even when the burst's KV, cached, fills

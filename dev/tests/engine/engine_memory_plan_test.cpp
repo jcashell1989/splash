@@ -1507,12 +1507,9 @@ void testServedPlanStagesAsTheSizedPlan() {
   }
 }
 
-// The floor of the routed experts' store: every slot when the run can
-// spill, else kExpertFloorShare of its slots, and all of a store
-// --expert-memory sizes, which is its cap too, spilling or not. The engine's
-// plan holds the store at its cap, the chunks above its floor it starts
-// without among the fixed bytes, so that the context, one request's KV
-// capacity and the KV admission keeps resident are the limit's. Flash-Next
+// The floor covers the reserved slots of a spilling run or a fixed
+// store and kExpertFloorShare of the slots otherwise. Only a spilling
+// run with an automatic store can borrow unused spill memory. Flash-Next
 // on the M6, with and without an SSD cache that takes writes
 // (--max-cache-disk 0).
 void testPlanSetsTheStoresFloor() {
@@ -1520,16 +1517,21 @@ void testPlanSetsTheStoresFloor() {
   const StreamedMemoryPlan spilling = requirePlan(inputs);
   require(spilling.spill.enabled && spilling.expertBytes && !spilling.expertFloorBytes &&
               spilling.expertFloorShare == 1.0,
-          "a store that can spill does not keep every slot as its floor");
+          "a store that can spill does not reserve its entire floor");
+  const uint64_t freeSpill = spilling.spill.floorBytes - spilling.spill.heldBytes();
+  require(freeSpill && spilling.expertBorrowBytes == std::min(freeSpill, inputs.experts.allBytes - spilling.expertBytes),
+          "an automatic store did not borrow just the on-demand part of the spill floor");
   StreamedMemoryInputs unwritable = inputs;
   unwritable.tierWritable = false;
   const StreamedMemoryPlan limit = requirePlan(unwritable);
+  require(!limit.expertBorrowBytes, "a store borrowed from a disabled spill tier");
   require(!limit.spill.enabled && limit.expertBytes && !limit.expertFloorBytes &&
               limit.expertFloorShare == model::kExpertFloorShare,
           "a store that cannot spill does not keep kExpertFloorShare of its slots");
   for (StreamedMemoryInputs sized : {inputs, unwritable}) {
     sized.experts.setting = {StreamedSetting::Mode::Size, 8 * kGiB};
     const StreamedMemoryPlan exact = requirePlan(sized);
+    require(!exact.expertBorrowBytes, "a fixed-size expert store borrowed spill memory");
     require(exact.expertBytes == 8 * kGiB && exact.expertFloorBytes == 8 * kGiB && exact.expertFloorShare == 1.0,
             std::string("--expert-memory did not set the store's cap and floor ") +
                 (sized.tierWritable ? "where the run can spill" : "without an SSD cache that takes writes"));

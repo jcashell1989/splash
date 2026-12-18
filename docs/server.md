@@ -419,23 +419,20 @@ less. A dense target's allowance is `--max-context`, so that its experts load
 whole wherever that context fits beside them and stream to hold it where it
 does not, or else the first 64K tokens too: its experts load whole only where
 they leave that much context, so a larger budget never serves a shorter one.
-Nothing in
-the plan rests on the host's memory at the start: an automatic expert store's
-cap is all that the budget gives it, and it starts at its floor, the chunks
-above it released; the memory ledger grows it into the room the host leaves
-before the engine is ready, and later as memory allows, as after giving them
-back ([streamed experts](#streamed-experts)). The chunks it starts without stay
-in the plan (`memory_plan.budget.host_held_back_bytes`), so that what loads
-whole, the floors, the context and the KV admission keeps in memory follow the
-budget alone, and a relaunch serves its first engine's context whatever the
-host holds then. The automatic SSD cache gives its state staging up where that
+The engine plans the context from the budget alone. The automatic expert
+store starts at its floor. Before Ready and between commands the memory
+ledger lets it grow as the host allows ([streamed experts](#streamed-experts)).
+Reserved chunks missing at startup count in
+`memory_plan.budget.host_held_back_bytes`. Where KV can spill, the store can
+also borrow room for extra chunks from the spill floor. This leaves the
+context, resident KV capacity and spill limits unchanged. The automatic SSD
+cache gives its state staging up where that
 alone would stream a part, unless the target's KV spills to it. A size of
 `--expert-memory` or `--ple-memory` sets its store exactly, charged among the
 floors, and the plan holds the context and KV beside it; an expert store of
 that size is all its floor. `--sparse-kv-memory` sets its own part. Under auto
-the plan holds them beside the expert store at its cap, and what the store
-gives back while memory is short only adds room ([streamed
-experts](#streamed-experts)). A size below the part's smallest store, a
+the plan holds them beside the expert store's reservation. A size below
+the part's smallest store, a
 `--sparse-kv-memory` beyond what the floors leave and a `--ple-memory` size for
 a table that cannot stream are refused, and startup logs how each part was
 sized. The arenas rest on the weights' formats and grow where a part
@@ -445,12 +442,10 @@ any weight loads: the target's images are read reserved, without memory or a
 write, which gives every projection its formats. So the plan is made before
 the weights load, a model whose floors the budget cannot hold is refused
 before anything loads, and the weights load once (`Weights loaded in N s.`),
-with the stores the plan gives, whatever streams. An automatic store sized for
-a run that spills keeps all of it as its floor. Where the run then cannot
-spill (the SSD cache turns off or its KV file does not open), the weights load
-once more for a store above its smallest size (`Weights loaded again`), whose
-floor is then 85% of its slots; a store at its smallest size is all its floor
-either way, and the weights do not load again.
+with the stores the plan gives, whatever streams. If the SSD cache later
+turns off or its KV file cannot open, the engine
+loads the weights again when it must remove borrowed chunks or change the
+floor. The store then keeps 85% of its reserved slots, at least its minimum.
 
 A block-sparse target serves the window where its floors hold a request of
 that length and the SSD cache has room for its KV, and otherwise the longest
@@ -705,13 +700,13 @@ context (`--expert-memory auto`, the default,
 such as `--expert-memory 16G`, its routed experts stay in their files on the
 SSD, and a store holds as many of them as fit (`ExpertStore`,
 `runtime/model/ExpertStore.hpp`): the weights shrink by the routed experts'
-bytes, and the store counts in their place at its cap
-(`target_weights_bytes` and `host_held_back_bytes`). Under auto its cap is
-all that the plan leaves the experts; it starts at its floor, the chunks
-above it released, which it takes as memory allows, and gives memory back
-down to its floor while requests or the Mac need it
-([memory and context](#memory-and-context)). The floor is every slot when KV
-can spill to the SSD cache, else 85% of them. With `--expert-memory SIZE`
+bytes. The plan counts the store's reservation in
+`target_weights_bytes` and `host_held_back_bytes`. Under auto the store
+starts at its floor. When KV can spill to the SSD cache, the floor holds the
+whole reservation. Extra chunks can borrow unused spill memory up to the
+planned spill floor less its tables and Index runway. Otherwise the floor
+holds 85% of the reserved slots. The store returns chunks down to its floor
+as needed ([memory and context](#memory-and-context)). With `--expert-memory SIZE`
 the store is exactly SIZE bytes, its slots, staging and tables, rounded to
 whole slots and chunks, which startup says where they differ: its cap and
 its floor both, so it neither grows nor gives memory back, and the context
@@ -781,8 +776,8 @@ off` loads every expert, as a SIZE that holds them all does.
   the step's load.
 - Experts of one format share their slots, held in chunks, each a buffer of
   its own of at most the device's largest buffer (`maxBufferLength`). One
-  chunk holds each format's floor: under auto every slot when KV can spill
-  to the SSD cache, else 85% of them, or every slot of the store
+  chunk holds each format's floor, which under auto covers all reserved
+  slots when KV can spill and otherwise 85%, or every slot of the store
   `--expert-memory SIZE` sizes;
   the rest lie in chunks of about 1 GiB
   (more where they would take more than 47, since the expert kernels' address
@@ -826,28 +821,30 @@ off` loads every expert, as a SIZE that holds them all does.
   cached prefixes nothing in use holds that leave memory at once, by the
   cache's order; the caches the model rebuilds; the cached prefixes that
   first need a copy on the SSD cache, whose writes it waits for rather than
-  take what follows; on a target whose KV can stay on the SSD cache, the
-  memory of [spilling requests](#kv-on-the-ssd)' pages of its priority or a
+  take what follows; borrowed expert chunks; on a target whose KV can stay
+  on the SSD cache, the memory of [spilling requests](#kv-on-the-ssd)'
+  pages of its priority or a
   lower one, then that request's own spill; then the store's last chunk, one
-  at a time; and only then anything in use. A start, optional work and memory
-  the host refused never take a chunk. When the host runs short of its 1 GiB
-  margin, the engine gives it cached prefixes and the caches the model rebuilds,
-  never a chunk; macOS's warning alone takes nothing. A chunk given back keeps
-  its experts that fit: they are copied to free slots below it, the experts the
+  at a time; and only then anything in use. Starts and optional work may
+  reclaim borrowed chunks where they may reclaim model caches. A host short
+  of its 1 GiB margin can also reclaim them. A macOS warning alone takes
+  nothing. A chunk given back keeps its experts that fit. They move to
+  free slots below it, the experts the
   slots' recycling would recycle first evicted to make room, and later steps
   read the evicted ones from the SSD again. Under macOS's critical pressure the
   engine gives the Mac, each second, the 1 GiB margin and what requests the host
   refused wait for, in the same order, every spilling request's pages and store
   chunks above the floor among them, never the store below its floor.
-- The store's cap is a reservation the engine repays: between commands, the
-  store tries to take one chunk back, one it gave back or started without,
+- Between commands, the store tries to take one chunk back, one it gave back
+  or started without,
   its slots empty, once 30 s have passed since its last try and since a
   request's claim last went unmet or took a chunk, a prefill between its
   passes, a spilling request's pages, its own spill or something in use (a
   request the cache served does not count), as long as no request waits for
   memory and the weights are not released. The chunk takes memory `--max-memory`
   leaves free, which needs normal pressure and 1 GiB to spare beyond the chunk;
-  for what that lacks the engine evicts cached prefixes that leave memory at
+  a borrowed chunk grows only into that free memory. For a reserved chunk
+  that needs more room the engine evicts cached prefixes that leave memory at
   once, only when they cover it, never one in use, the prefix the newest
   conversation resumes from or those that requests waiting to start would resume
   from. A chunk such prefixes pay for whole comes back under macOS's warning too
@@ -858,8 +855,7 @@ off` loads every expert, as a SIZE that holds them all does.
   burst's KV, cached, fills the room. Each chunk given back or taken back logs a
   line (`Expert store gave back`, `Expert store took back`). Elasticity serves
   concurrency, the prefix cache and the rest of the Mac; the advertised context
-  is planned with the store at the cap the engine's limit gives it and does not
-  change.
+  stays fixed throughout.
 - The store's live chunks and staging are released while idle with the
   weights and restored with them: its floor and staging, as the request
   waiting needs them; its elastic chunks come back afterwards as above, a

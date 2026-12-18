@@ -346,6 +346,12 @@ StreamedMemoryResult planParts(const StreamedMemoryInputs &in, const Part &exper
       growHotTarget(static_cast<uint64_t>(left - needed));
     }
   }
+  // The spill floor holds the tables and Index runway from startup.
+  // Only the rest can back extra, reclaimable slots. A fixed-size
+  // store and a replan of an already loaded store take no loan.
+  if (spill.enabled && experts.automatic && plan.expertBytes)
+    plan.expertBorrowBytes =
+        std::min(experts.all - plan.expertBytes, saturatingSubtract(spill.floorBytes, spill.heldBytes()));
   return {plan, {}};
 }
 

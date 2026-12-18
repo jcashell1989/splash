@@ -38,7 +38,8 @@ template <class ReleaseOne> uint64_t releaseUnits(uint64_t bytes, ReleaseOne rel
 // floor coming back (growTowardCap). Released while idle, it holds nothing.
 class ExpertStorePool final : public ElasticPool {
 public:
-  explicit ExpertStorePool(ExpertStore &store) noexcept : store_(store) {}
+  explicit ExpertStorePool(ExpertStore &store, bool borrowed = false) noexcept
+      : store_(store), borrowed_(borrowed) {}
 
   [[nodiscard]] PoolState state() const override {
     const ExpertStoreStats stats = store_.stats();
@@ -48,7 +49,8 @@ public:
             .capBytes = stats.capBytes,
             .releaseUnitBytes = stats.releaseUnitBytes,
             .releaseUnits = stats.releaseUnits,
-            .growUnitBytes = stats.growUnitBytes};
+            .growUnitBytes = stats.growUnitBytes,
+            .borrowed = borrowed_};
   }
   uint64_t release(uint64_t bytes) override {
     const ExpertStoreStats stats = store_.stats();
@@ -61,6 +63,7 @@ public:
 
 private:
   ExpertStore &store_;
+  bool borrowed_;
 };
 
 // The hot block cache of spilled K/V. The floors of the lanes that decode

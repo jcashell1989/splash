@@ -1846,17 +1846,10 @@ void testRelaunchKeepsTheSpilledContext(const char *metallibPath) {
           "a relaunch for --max-context served less than its first engine's context for want of SSD room");
 }
 
-// An automatic expert store keeps every slot as its floor only where the run
-// spills, except at its smallest size, where every slot is its floor at any
-// share. A byte short of the least budget that loads every expert,
-// Flash-Next's experts stream through a store the plan sizes beside a spill,
-// all of it its floor, in one load. Where the SSD cache's files then cannot
-// be made, the run serves without spilling: the weights load once more, and
-// the store keeps kExpertFloorShare of its slots, as in a run that cannot
-// spill. A budget lower by the experts' bytes above their smallest store
-// gives that store, beside a spill too: without the SSD cache's files it is
-// all its floor still, and the weights load as often as where the run
-// spills. Each start reports the store once, as the run serves it.
+// A spilling run starts at its reserved floor, even where it may borrow
+// chunks above it. A run that fails to open its spill file must remove
+// that loan and use the ordinary floor share. Check both the last budget
+// before all experts fit and the smallest store.
 void testAStoreKeepsTheFloorOfTheRunsSpill(const char *metallibPath) {
   const test::TemporaryDirectory root("splash-store-floor");
   RuntimeResourcesConfig config = flashNextConfig(metallibPath, root.path());
@@ -1871,9 +1864,9 @@ void testAStoreKeepsTheFloorOfTheRunsSpill(const char *metallibPath) {
   }
   config.maximumMemoryBytes = streams;
   const StreamedStart spilling = startStreamed(config);
-  require(spilling.tier && spilling.experts && spilling.experts->floorBytes == spilling.experts->capBytes &&
-              spilling.loads == 1,
-          "a store sized beside a spill did not keep all of it as its floor, in one load");
+  require(spilling.tier && spilling.experts && spilling.experts->liveBytes == spilling.experts->floorBytes &&
+              spilling.experts->floorBytes <= spilling.experts->capBytes && spilling.loads == 1,
+          "a store sized beside a spill did not start at its floor in one load");
   // A start of `at` with the temporary directory a regular file while the
   // runtime starts, where no file of the SSD cache can be made.
   const auto startClosed = [&](const RuntimeResourcesConfig &at) {
@@ -1897,7 +1890,7 @@ void testAStoreKeepsTheFloorOfTheRunsSpill(const char *metallibPath) {
     return closed;
   };
   const StreamedStart closed = startClosed(config);
-  require(!closed.tier && closed.experts && closed.experts->capBytes == spilling.experts->capBytes &&
+  require(!closed.tier && closed.experts && closed.experts->capBytes == spilling.experts->floorBytes &&
               closed.experts->floorBytes < closed.experts->capBytes && closed.loads == 2 &&
               occurrences(closed.log, "Routed experts stream") == 1 &&
               closed.log.find(std::to_string(static_cast<int>(model::kExpertFloorShare * 100)) +
@@ -1907,13 +1900,15 @@ void testAStoreKeepsTheFloorOfTheRunsSpill(const char *metallibPath) {
       model::streamableWeights(config.modelRoot, config.model, {.streamExperts = true});
   config.maximumMemoryBytes = streams - (weights.expertBytes - weights.expertMinimumBytes);
   const StreamedStart least = startStreamed(config), smallest = startClosed(config);
-  require(least.tier && least.experts && least.experts->capBytes == weights.expertMinimumBytes,
-          "a budget lower by the experts' bytes above their smallest store gave another store");
+  require(least.tier && least.experts && least.experts->floorBytes == weights.expertMinimumBytes &&
+              least.experts->liveBytes == least.experts->floorBytes && least.experts->capBytes > least.experts->floorBytes &&
+              least.loads == 1 && least.log.find("borrowed from unused KV spill memory") != std::string::npos,
+          "the smallest reserved store did not leave its loan for growth after warmup");
   require(!smallest.tier && smallest.experts && smallest.experts->capBytes == weights.expertMinimumBytes &&
-              smallest.experts->floorBytes == smallest.experts->capBytes && smallest.loads == least.loads &&
+              smallest.experts->floorBytes == smallest.experts->capBytes && smallest.loads == 2 &&
               occurrences(smallest.log, "Routed experts stream") == 1 &&
               smallest.log.find("100% of its slots") != std::string::npos,
-          "a store at its smallest size, sized beside a spill the run could not make, loaded again");
+          "the smallest store kept a loan after its spill file failed to open");
 }
 
 // A relaunch is planned as its first engine was. That of a server started

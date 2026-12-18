@@ -922,8 +922,10 @@ struct Runtime::Impl {
     forgetStepCosts = std::move(value.forgetStepCosts);
     if (states.stagingState().currentBytes)
       pools.push_back(&stateStagingPool);
+    // When KV spills, every chunk above the reserved store borrows
+    // its memory from the spill floor.
     if (ExpertStore *store = model.expertStore())
-      pools.push_back(&expertPool.emplace(*store));
+      pools.push_back(&expertPool.emplace(*store, blockCache != nullptr));
     if (blockCache) {
       pools.push_back(&hotBlocksPool.emplace(*blockCache));
       pools.push_back(&stagingPool);

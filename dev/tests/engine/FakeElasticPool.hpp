@@ -40,6 +40,7 @@ public:
             .capBytes = uint64_t{cap} * unitBytes_,
             .releaseUnitBytes = units_ > floorUnits_ ? unitBytes_ : 0,
             .growUnitBytes = units_ < cap ? unitBytes_ : 0,
+            .borrowed = borrowed,
             .rebuildOnly = rebuildOnly};
   }
   [[nodiscard]] uint64_t release(uint64_t bytes) override {
@@ -73,6 +74,7 @@ public:
   // a cache the model builds on use such as the vision arena), which the
   // test sets.
   bool rebuildOnly = false;
+  bool borrowed = false;
   // Its units live requests hold from now on, its floor, as a refused image
   // start keeps the vision arena its image fits (StateAdmission::held).
   void hold(uint32_t units) {

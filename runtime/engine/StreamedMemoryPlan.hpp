@@ -71,14 +71,15 @@ struct StreamedMemoryInputs final {
 
 // The stores the plan streams the parts through, zero for a part that loads
 // whole or a model without it, and a spill-capable target's plan. The
-// routed experts' store takes expertBytes, its cap, starts at its floor and
-// gives back what memory needs down to it: expertFloorBytes, all of the
-// store where --expert-memory sizes it, or where that is zero
-// expertFloorShare of its slots (model::ExpertStoreOptions::floorBytes,
-// floorShare). The ledger grows it toward its cap
-// (MemoryGovernor::growToTargets).
+// routed experts' store reserves expertBytes. Its floor is expertFloorBytes
+// for a fixed size and expertFloorShare of the reserved slots otherwise.
+// The ledger grows it toward expertBytes + expertBorrowBytes as memory
+// allows (MemoryGovernor::growToTargets).
 struct StreamedMemoryPlan final {
   uint64_t expertBytes = 0;
+  // Extra slots an automatic store can borrow from the spill floor while
+  // its readers and KV pages are idle. Only expertBytes is reserved.
+  uint64_t expertBorrowBytes = 0;
   uint64_t expertFloorBytes = 0;
   double expertFloorShare = model::kExpertFloorShare;
   uint64_t tableBytes = 0;
@@ -89,10 +90,9 @@ struct StreamedMemoryPlan final {
   KvSpillPlan spill{};
 };
 
-// The share of its slots an automatic routed experts' store keeps as its
-// floor: all of them where the run's KV can spill, which gives memory back
-// instead while every chunk the store gives up costs expert reads from the
-// SSD until it regrows; otherwise model::kExpertFloorShare (0.85).
+// The share of the reservation an automatic store keeps as its floor.
+// Where KV can spill it keeps the full reservation. Any slots above
+// that floor borrow memory only until a request or the host needs it.
 [[nodiscard]] constexpr double expertFloorShare(bool spills) noexcept {
   return spills ? 1.0 : model::kExpertFloorShare;
 }
