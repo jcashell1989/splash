@@ -13,6 +13,7 @@
 #include "model/ModelSizing.hpp"
 #include "model/Qwen4Exp.hpp"
 #include "model/Runtime.hpp"
+#include "model/WeightImages.hpp"
 #include "model/RuntimeArenas.hpp"
 #include "model/SparseRowStore.hpp"
 #include "model/SsdReaders.hpp"
@@ -2571,6 +2572,20 @@ void testStreamedRuntimeBoundary(RuntimeResourcesConfig moe) {
   require(!runtime->pools()[0]->state().rebuildOnly && runtime->pools()[1]->state().rebuildOnly &&
               runtime->pools()[2]->state().rebuildOnly,
           "the store, which the lanes in service read through, is a pool a start may take, or its vision's are not");
+  // The tower is needed only between image admission and the last encode.
+  // Keep it through a short pause, without keeping it for the full model timeout.
+  resources->deferVisionWeights();
+  const auto &images = resources->modelContext().model.images;
+  const uint64_t tower = images->deferredBytes();
+  require(tower && !images->released(), "the streamed model kept the vision tower");
+  for (double start : {0.0, 50'000.0}) {
+    images->restoreDeferred();
+    runtime->releaseIdleVision(start);
+    runtime->releaseIdleVision(start + 9'999);
+    require(!images->deferredBytes(), "vision weights were released during the keep-alive");
+    runtime->releaseIdleVision(start + 10'000);
+    require(images->deferredBytes() == tower && !images->released(), "idle vision weights stayed resident");
+  }
   // The store starts at its floor: a unit it takes, then gives back.
   model::ElasticPool &experts = *runtime->pools()[0];
   metal::MetalBackend &backend = resources->backend();

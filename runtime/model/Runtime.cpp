@@ -565,6 +565,7 @@ struct Runtime::Impl {
   // and no refused start holds it. Injecting already encoded rows needs no
   // vision arena.
   std::shared_ptr<ops::ImageEncoder> vision;
+  std::optional<double> visionIdleSince;
   // Every image's rows while anything holds them, so that a placement of
   // the same image anywhere shares them. The entries of rows nothing holds
   // any more go when the next start with images adds its own (activate).
@@ -1298,6 +1299,7 @@ struct Runtime::Impl {
     }
     if (encoder)
       vision = std::move(encoder);
+    if (encodePatches) visionIdleSince.reset();
     counters.imageEmbeddingReuses += shared.size();
     images = std::move(staged);
     return admission;
@@ -3938,6 +3940,24 @@ Runtime::Runtime(RuntimeContext context)
 Runtime::~Runtime() = default;
 
 void Runtime::checkHealth() { impl_->backend.checkHealth(); }
+
+void Runtime::releaseIdleVision(double nowMilliseconds) {
+  auto &s = *impl_;
+  const auto &images = s.model.images;
+  if (!images || !images->canDefer() || s.model.vision.files.empty()) return;
+  // A pending start can pin the encoder across a resource retry. An
+  // encode in flight still owns unencoded rows until its ticket completes.
+  if (s.vision.use_count() > 1 || !s.visionIdle()) {
+    s.visionIdleSince.reset();
+    return;
+  }
+  if (!s.visionIdleSince) s.visionIdleSince = nowMilliseconds;
+  constexpr double keepMilliseconds = 10'000;
+  if (nowMilliseconds - *s.visionIdleSince < keepMilliseconds) return;
+  s.vision.reset();
+  images->deferLast(s.model.vision.files.back().relativePath);
+  s.visionIdleSince.reset();
+}
 
 void Runtime::beginColdRequest(const ModelRequest &request,
                                uint32_t stateLane) {

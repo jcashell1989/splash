@@ -717,8 +717,11 @@ off` loads every expert, as a SIZE that holds them all does.
 - With streamed experts, the server validates the vision tower at startup
   and releases its weights after warmup. The first image that needs
   encoding reloads those weights as part of request admission. The store
-  can return chunks to make room. Subsequent images use the resident
-  tower. Image and PDF support stay enabled.
+  can return chunks to make room. Once the last image finishes encoding,
+  the tower and its scratch stay available for ten seconds, then return
+  their memory between commands. Cached embeddings can still serve a
+  repeated image. A new image reloads the tower. Text-only requests
+  leave it unloaded, including after a full idle release.
 - Each MoE layer of a command loads the experts its rows route that are not
   resident: after the layer's routing, a host step of the command claims
   slots for them, recycled by adaptive replacement (ARC: the experts decode

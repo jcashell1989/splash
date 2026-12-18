@@ -18,7 +18,7 @@ namespace splash::model {
 
 WeightFile WeightImages::load(ImagePlan image) {
   // A restore's writer holds its image in place (restore()).
-  if (deferred_) throw std::logic_error("weights load after deferring the last image");
+  if (last_ != Last::Required) throw std::logic_error("weights load after deferring the last image");
   if (released_ && restored_) throw std::logic_error("weights load while a restore is under way");
   metal::MetalBuffer buffer =
       released_ ? backend_->reserveBuffer(image.bytes, metal::BufferStorage::Shared, image.component)
@@ -32,18 +32,18 @@ WeightFile WeightImages::load(ImagePlan image) {
 }
 
 void WeightImages::deferLast(std::string_view component) {
-  if (released_ || deferred_ || images_.empty() || images_.back().component != component)
+  if (released_ || last_ == Last::Deferred || images_.empty() || images_.back().component != component)
     throw std::logic_error("only the last resident weight image can be deferred");
   backend_->releaseMemory(images_.back().buffer);
-  deferred_ = true;
+  last_ = Last::Deferred;
 }
 
 uint64_t WeightImages::deferredBytes() const noexcept {
-  return deferred_ ? images_.back().buffer.sizeBytes() : 0;
+  return last_ == Last::Deferred ? images_.back().buffer.sizeBytes() : 0;
 }
 
 void WeightImages::restoreDeferred() {
-  if (!deferred_) return;
+  if (last_ != Last::Deferred) return;
   if (released_) throw std::logic_error("deferred image requested while weights are released");
   Image &image = images_.back();
   backend_->restoreMemory(image.buffer);
@@ -53,7 +53,7 @@ void WeightImages::restoreDeferred() {
     backend_->releaseMemory(image.buffer);
     throw;
   }
-  deferred_ = false;
+  last_ = Last::Resident;
 }
 
 WeightImages::~WeightImages() { static_cast<void>(endWrite()); }
@@ -73,6 +73,7 @@ void WeightImages::release() {
   // During a restore, only the images it took back hold memory.
   const size_t held = released_ ? restored_ : activeImages();
   for (size_t index = 0; index < held; ++index) backend_->releaseMemory(images_[index].buffer);
+  if (canDefer()) last_ = Last::Deferred;
   released_ = true;
   restored_ = 0;
 }

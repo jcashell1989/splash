@@ -1124,6 +1124,10 @@ class RuntimeModel : public Model {
 public:
   ~RuntimeModel() override = default;
 
+  // At a command-free point, return idle vision memory independently
+  // of the full-model idle timeout.
+  virtual void releaseIdleVision(double /*nowMilliseconds*/) {}
+
   // The fewest rows of each class of prefill chunk whose kernels the start
   // warms (ops::ExecutionPlans::prefillRowClasses, of the target's MoE
   // blocks and relative attention).

@@ -229,14 +229,27 @@ void testWeightImages(MetalBackend &backend, const std::filesystem::path &root) 
         images.restoreDeferred();
         require(!images.deferredBytes() && readBack(), "restoring the deferred image changed its view");
         images.release();
+        splash::test::restoreWeights(images);
+        require(!images.released() && !retained.contents() && images.deferredBytes() == fileBytes,
+                "a full restore reloaded a demand-loaded image");
+        // Exercise ordinary and deferred restores against the same edited file.
+        splash::model::WeightImages ordinary(backend, "fixture");
+        WeightFile normal = ordinary.load(fileImage(validPath, "test/valid.bin", "TEST0001", 7, 9));
+        static_cast<void>(normal.section(sizeof(expected), "payload"));
+        normal.finish();
+        ordinary.release();
         descriptor = open(validPath.c_str(), O_WRONLY | O_CLOEXEC);
         const uint32_t edit = 1;
         require(descriptor >= 0 &&
                     pwrite(descriptor, &edit, sizeof(edit), kWeightFileAlignment) == sizeof(edit),
                 "unable to write the loaded file");
         close(descriptor);
-        rejects([&] { splash::test::restoreWeights(images); }, "written while the model is loaded",
+        rejects([&] { splash::test::restoreWeights(ordinary); }, "written while the model is loaded",
                 "a restore read a file written since it was opened");
+        rejects([&] { images.restoreDeferred(); }, "written while the model is loaded",
+                "a deferred restore read a changed file");
+        require(!retained.contents() && images.deferredBytes() == fileBytes,
+                "a failed restore left a deferred image resident");
     }
     retained = MetalBuffer{};
     require(backend.memoryStats().allocatedBytes == baseline,
