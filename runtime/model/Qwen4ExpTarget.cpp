@@ -144,7 +144,6 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
     PrefillStep &step = steps[index];
     planAttention(step);
     step.indexOffsets = offsets;
-    step.singleStep = steps.size() == 1;
     step.rangeFirst = layers.first;
     step.rangeEnd = layers.end;
     if (const QwenTargetDecodeBuffers *d = step.decode) {
@@ -158,6 +157,10 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
       step.laneBlocks = steps_.verifyBlocks(std::span(positions).first(d->step.lanes));
     } else {
       step.scratch = steps_.prefillScratch(index);
+      // Init consumes the embeddings before any layer runs. Keep each
+      // chunk's branch there until the next layer's first mix can fold it
+      // into the streams, even while the other chunks run their experts.
+      step.scratch.branch = step.buffers.hidden[0];
       step.blocks = begins ? steps_.preparePrefill(index, chunks[index]) : steps_.prefillBlocks(index, chunks[index]);
     }
     step.ffn = {.input = step.buffers.normalized,
@@ -220,7 +223,7 @@ bool Qwen4ExpTarget::attends(uint32_t index) const {
 }
 
 bool Qwen4ExpTarget::defersCombine(const PrefillStep &step, uint32_t index) const {
-  if (!step.decode && (!step.singleStep || index < step.rangeFirst ||
+  if (!step.decode && (index < step.rangeFirst ||
                        (index + 1 >= step.rangeEnd && step.rangeEnd != applications_.size())))
     return false;
   const bool next = index + 1 < applications_.size();

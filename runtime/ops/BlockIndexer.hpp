@@ -142,8 +142,8 @@ struct BlockIndexer final {
   static void addPool(metal::CommandGraph &graph, const IndexerSequenceBlocks &blocks, const NormWeights &keyNorm,
                       metal::MetalBuffer inverseFrequencies, float ropeScale, const IndexerSequence &sequence);
   // A prompt sequence's rows' scores of their complete blocks' pooled keys
-  // and, from them, their bitmaps, in batches of the score scratch's
-  // scoreRows rows.
+  // and, from them, their bitmaps, in batches of at least scoreRows
+  // rows, more where the sequence's history leaves room in the scratch.
   static void addSelect(metal::CommandGraph &graph, metal::MetalBuffer queries, metal::MetalBuffer scores,
                         uint32_t scoreRows, metal::MetalBuffer mask, const IndexerSequence &sequence);
   // A verify step's pool: each of its rows that completes a block pools it

@@ -1045,7 +1045,8 @@ void qsaPrefillStep(MetalBackend &backend, CommandGraph &graph, QsaLane &lane, u
 // A QSA case: `lanes` lanes, lane l with a context of tokens + 61 l tokens,
 // whose last `rows` are a prompt sequence's rows, which attend sparsely past
 // `top` complete blocks; one projection of every lane's rows, then each
-// sequence's pool and selection, its rows scored 8 at a time. Earlier steps
+// sequence's pool and selection, with 8 rows of score scratch, wider
+// than needed when padding is given. Earlier steps
 // pooled the tokens before them in prefill steps of `chunk` rows. The first
 // `tied` blocks of each lane's tokens have one raw key, zero on the rotated
 // dimensions, so that their pooled keys and every row's scores of them are
@@ -1060,6 +1061,7 @@ struct QsaCase final {
   uint32_t lanes;
   uint32_t chunk;
   bool yarn = false;
+  uint32_t padding = 0;
 };
 
 void qsaTest(MetalBackend &backend, QsaCase c) {
@@ -1084,7 +1086,7 @@ void qsaTest(MetalBackend &backend, QsaCase c) {
       for (uint32_t d = 0; d < D; ++d) x.raw[uint64_t{t} * D + d] = d < 64 ? 0.0f : tiedKey[d];
     for (MetalBuffer &pending : x.pending) pending = upload(backend, std::vector<uint16_t>(kQsaPendingBytes / 2, 0));
   }
-  const uint32_t words = (mostTokens / 4 + 2 + 31) / 32, stride = words * 32;
+  const uint32_t words = (mostTokens / 4 + 2 + 31) / 32, stride = words * 32 + c.padding;
   // Extents of at most the pages an entry indexes, back to back, each
   // holding the layer's index past a region of other bytes: the pooled keys
   // of its pages. Each lane's index table holds its pages' entries.
@@ -2290,6 +2292,16 @@ void qsaScratchCoversWindow(MetalBackend &backend) {
       const model::Qwen4Steps steps(targetWeights, geometry, backend, 1);
       const model::Qwen4Scratch prefill = steps.prefillScratch(0), verify = steps.verifyScratch(geometry.stepRows());
       const uint64_t scores = uint64_t{prefill.scoreRows} * prefill.scoreStride;
+      const auto separate = [](const MetalBuffer &a, const MetalBuffer &b) {
+        const auto first = reinterpret_cast<uintptr_t>(a.contents()), second = reinterpret_cast<uintptr_t>(b.contents());
+        return first + a.sizeBytes() <= second || second + b.sizeBytes() <= first;
+      };
+      for (const auto *s : {&prefill, &verify}) {
+        check(!separate(s->normalized, s->indexerQuery) && separate(s->qsaScores, s->qsaMask) &&
+                  separate(s->gate, s->pleGated) && separate(s->pleConvolution, s->qsaScores) &&
+                  separate(s->pleConvolution, s->normalized) && separate(s->qsaKeys, s->pleGated),
+              "QSA reuses mix scratch and preserves convolution and key history");
+      }
       if (!nativeScores) nativeScores = scores;
       const std::string name = std::string(family) + "'s " + std::to_string(window) + "-token window";
       check(geometry.contextTokens() == window && selects(prefill, kChunk, {window - kChunk}) &&
@@ -2929,6 +2941,9 @@ int main(int argc, const char *argv[]) {
         plePackedLanes(backend);
         plePackedCommit(backend);
         qsaTest(backend, {150, 20, 16, 0, 1, 7});
+        // Pack a short history in a wider window. The first batch spans
+        // multiple tiles, the second ends inside a tile.
+        qsaTest(backend, {150, 37, 16, 0, 1, 7, false, 128});
         // A threshold inside a run of equal scores: fewer other blocks than
         // the budget.
         qsaTest(backend, {4100, 20, 600, 700, 1, 2048});

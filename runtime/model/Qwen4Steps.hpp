@@ -27,8 +27,8 @@ class SparseRowStore;
 // The scratch of a step's rows (a prefill chunk's or a decode step's): the
 // fp32 residual streams, a mix's normalized streams, low-rank and gate rows
 // and injection weights, and the injection dots' parts and counters of a
-// mix of few rows (ops::HyperNormScratch), a block's branch and the zero rows
-// the MoE adds its output to, the PLE layer's row ids, gathered rows, projections, gated
+// mix of few rows (ops::HyperNormScratch), a decode block's branch (a
+// prefill uses its chunk's embedding buffer), the MoE's zero residual, the PLE layer's row ids, gathered rows, projections, gated
 // values and convolution inputs, and the QSA indexer's projections, prepared
 // queries, raw keys (a decode step's keys of every attention layer,
 // keyLayerRows rows apart, which its commit reads), scores of scoreRows rows

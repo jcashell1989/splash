@@ -130,7 +130,15 @@ void BlockIndexer::addSelect(metal::CommandGraph &graph, metal::MetalBuffer quer
   requireBytes(scores, uint64_t{std::min(scoreRows, sequence.rows)} * sequence.scoreStride * sizeof(float),
                "indexer score");
   requireBytes(mask, uint64_t{sequence.rows} * sequence.maskWords * sizeof(uint32_t), "indexer bitmap");
-  // The rows in batches of the scratch's rows.
+  // Only this sequence's complete blocks need scores. Pack shorter
+  // histories into the same scratch in whole score tiles, keeping all
+  // rows of a tile together and the bitmaps at their original stride.
+  if (blocks && scoreRows < sequence.rows) {
+    params.score_stride = std::min(sequence.scoreStride, (blocks + 31) / 32 * 32);
+    const uint64_t capacity = uint64_t{scoreRows} * sequence.scoreStride / params.score_stride;
+    const uint64_t rows = capacity / BLOCK_INDEXER_SCORE_ROWS * BLOCK_INDEXER_SCORE_ROWS;
+    scoreRows = std::max(scoreRows, static_cast<uint32_t>(std::min<uint64_t>(rows, sequence.rows)));
+  }
   for (uint32_t offset = 0; offset < sequence.rows; offset += scoreRows) {
     params.row_offset = offset;
     params.rows = std::min(scoreRows, sequence.rows - offset);
