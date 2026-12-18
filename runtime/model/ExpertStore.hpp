@@ -23,7 +23,9 @@
 // resident costs GPU time, so they are few. A size of several blocks
 // streams: its slots are recycled across its blocks by adaptive replacement
 // (SlotRecycler), which keeps the experts decode steps route again and
-// again, and recycles a long prefill chunk's loads first. A size of one
+// again, and recycles a long prefill chunk's loads first. Before that
+// scan, it also recycles the prompt's below-average routes first when
+// the prompt has more routes than a block has experts. A size of one
 // block (a layer whose experts take formats no other layer's do, as a
 // dynamic quantization leaves some) holds every one of its experts, in its
 // floor chunk alone: they are read when the store is built or restored, and
@@ -35,9 +37,9 @@
 // never one of an expert the same load routes, and reads the rows of some
 // of them into places of the store's staging, then a repack
 // (moe_expert_load) of those places into their slots. A load of at most 32
-// rows (a decode step's, or a prompt chunk's of so few rows)
-// is one round over every place; any other load stages half the places a
-// round, as many rounds as its rows may need, so that the other half is free
+// rows takes one round over every place. So does a prompt chunk before
+// the long-chunk scan if staging holds the whole block. Other loads
+// stage half the places per round, leaving the other half free
 // for the read-ahead below while the GPU repacks. A run of consecutive
 // experts' rows that a file stores as they are is read straight from it
 // (F_NOCACHE without the buffer cache): its bytes widened to whole pages, into
@@ -52,7 +54,7 @@
 // the GPU runs, into the places the round left free, an expert at a time in
 // pieces of at most kAheadPieceBytes (whole, where reading any of its rows
 // reads all of its codes: GPTQ's, AWQ's), most likely first: the load's experts
-// of its next round, or after a cycle's load's round the next block's experts
+// of its next round, or after a single round the next block's experts
 // that are likely routed and not resident, those the next block's router
 // picks from the rows this block's input routes (the rows change little from
 // block to block), by their summed routing weights. A long chunk (rows * topK

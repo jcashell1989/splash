@@ -431,21 +431,19 @@ would stream a part, unless the target's KV spills to it. A size of
 `--expert-memory` or `--ple-memory` sets its store exactly, charged among the
 floors, and the plan holds the context and KV beside it; an expert store of
 that size is all its floor. `--sparse-kv-memory` sets its own part. Under auto
-the plan holds them beside the expert store's reservation. A size below
-the part's smallest store, a
-`--sparse-kv-memory` beyond what the floors leave and a `--ple-memory` size for
-a table that cannot stream are refused, and startup logs how each part was
-sized. The arenas rest on the weights' formats and grow where a part
-streams: prefill groups for streamed experts, a step's staged rows for a
-streamed table. The files' headers give them for whatever streams before
-any weight loads: the target's images are read reserved, without memory or a
-write, which gives every projection its formats. So the plan is made before
-the weights load, a model whose floors the budget cannot hold is refused
-before anything loads, and the weights load once (`Weights loaded in N s.`),
-with the stores the plan gives, whatever streams. If the SSD cache later
-turns off or its KV file cannot open, the engine
-loads the weights again when it must remove borrowed chunks or change the
-floor. The store then keeps 85% of its reserved slots, at least its minimum.
+the plan holds them beside the expert store's reservation. The engine
+refuses a size below the part's smallest store, a `--sparse-kv-memory` beyond
+what the floors leave, or a `--ple-memory` size for a table that cannot
+stream. Startup logs how each part was sized. The arenas depend on the
+weights' formats. They grow to hold prefill groups for streamed experts
+and a step's staged rows for a streamed table. Before any weights load,
+the engine reads the file headers to determine the projection formats.
+It refuses a model whose floors exceed the budget at that point. Otherwise
+it loads the weights once (`Weights loaded in N s.`), with the stores the
+plan gives. If the SSD cache later turns off or its KV file cannot open,
+the engine reloads the weights
+when it must remove borrowed chunks or change the floor. The automatic
+store then keeps 85% of its reserved slots, at least its minimum.
 
 A block-sparse target serves the window where its floors hold a request of
 that length and the SSD cache has room for its KV, and otherwise the longest
@@ -724,18 +722,18 @@ off` loads every expert, as a SIZE that holds them all does.
 - Each MoE layer of a command loads the experts its rows route that are not
   resident: after the layer's routing, a host step of the command claims
   slots for them, recycled by adaptive replacement (ARC: the experts decode
-  steps route again stay while the others pass through, and a prompt's
-  experts go first), and reads them from their
-  files into a staging of a decode cycle's experts on the engine's SSD
-  readers, and a repack kernel writes them into their slots before the expert
-  passes over them run. A load of at most 32 rows (a decode step's under
-  `--verify-rows auto`, which never takes more at any lanes, or a prompt
-  chunk's) is one such round; a longer command's loads, a `--verify-rows all`
-  step's of five lanes or more among them, take as many rounds as its rows may
-  route experts, each staging half of the staging while the other half is
-  read ahead. The kernels find every routed expert through a table of its slot
-  and the chunks that hold its slots, so resident experts, one chunk of every
-  expert, and streamed experts run the same kernels.
+  steps route again stay while the others pass through). Long prompt
+  chunks recycle first. In shorter prompts with more routes than experts,
+  the store gives experts routed below the block average the same treatment.
+  SSD readers load the missing experts into staging. A repack kernel
+  writes them into their slots before the expert passes run. A load of at
+  most 32 rows takes one round. When staging already holds a full block,
+  a single prompt chunk can also use one round until it reaches three
+  routes per expert on average (96 tokens on Qwen4-35B-A3B). Other loads
+  stage half the places per round while the readers fill the other half.
+  The kernels use a table to find each
+  expert's slot and chunk, so resident and streamed experts run the same
+  kernels.
 - For ordinary block weights, grouping puts the tiles of resident experts
   first and those a load brings last (their slot-table entry is marked absent). Every
   command's expert passes over the resident ones and the shared expert, each
@@ -771,8 +769,8 @@ off` loads every expert, as a SIZE that holds them all does.
   hold its 104 GB.
 - While the GPU repacks a round or runs a layer, the next round's experts or
   the next block's likely experts are read ahead: those the next block's
-  router picks from this block's input in a load of a cycle's rows; after a
-  long prefill chunk's last repack, one more host step reads nearly all of the
+  router picks from this block's input in a single round. After a long
+  prefill chunk's last repack, one more host step reads nearly all of the
   next block's into the whole staging. A load takes the read-ahead over without
   waiting for its reads of experts it does not route, and a read ahead of an
   expert no load routes may fail without failing anything. A decode step
@@ -1329,13 +1327,12 @@ what memory holds, as a dense target's is.
   From then on it is a spilling request like any other, a prefill going on
   as one's.
   No other request and no shortage of the host's makes a request spill.
-  When other memory is short,
-  a state, a spilling request's reads, or the host's, what can go goes in a
-  fixed order: a cached prefix, the caches the model rebuilds, the pages of
-  spilling requests (below; for the host only under macOS's warning or
-  critical pressure),
-  then, for a request in service, a chunk of the store above its floor, of
-  which a target that can spill has none.
+  When a request or the host needs memory, the engine first reclaims
+  cached prefixes and caches the model can rebuild. It then takes back
+  borrowed expert chunks before releasing a spilling request's pages
+  (below). For the host it releases pages only under warning or critical
+  memory pressure. A request in service can also reclaim reserved expert
+  chunks above the floor.
 - A spilling request writes each committed page once to the SSD cache and
   keeps the page in memory while memory lasts: it decodes on its pages in
   memory and reads nothing back. Once memory is short, a page whose copy has

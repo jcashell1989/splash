@@ -328,15 +328,17 @@ bool longChunk(const MoeShape &shape, uint32_t rows) {
 // The host steps of a load of `rows` rows, a round each: the staging places
 // the experts of a block a decode cycle's rows may route, and at least two; a
 // load of at most a cycle's rows, which they hold, stages them all in one
-// round, any other load half of them a round. A long chunk's load whose next
+// round, as does a single prompt chunk before the long scan when the
+// staging holds a whole block. Other loads stage half. A long chunk whose next
 // block streams (`nextStreams`) reads it ahead in one step more.
-uint32_t loadSteps(const MoeShape &shape, uint32_t rows, bool nextStreams) {
+uint32_t loadSteps(const MoeShape &shape, uint32_t rows, bool nextStreams, bool prefill = false) {
   // The store's (ExpertStore.cpp's kCycleRows), fewer than four 16-row lanes'.
   constexpr uint32_t cycleRows = 32;
   const uint64_t places =
       std::max<uint64_t>(2, std::min<uint64_t>(shape.experts, uint64_t{cycleRows} * shape.expertsPerToken));
   const uint64_t routable = std::min<uint64_t>(shape.experts, uint64_t{rows} * shape.expertsPerToken);
-  const uint64_t perRound = rows <= cycleRows ? places : places / 2;
+  const bool oneRound = rows <= cycleRows || (prefill && places == shape.experts && !longChunk(shape, rows));
+  const uint64_t perRound = oneRound ? places : places / 2;
   return static_cast<uint32_t>((routable + perRound - 1) / perRound) + (longChunk(shape, rows) && nextStreams);
 }
 
@@ -449,19 +451,20 @@ int streamedExperts(MetalBackend &backend, const MoeShape &shape, const std::fil
     // than their step, and prefill chunks of fresh rows, the two blocks
     // taking turns, so each block's load evicts the other's experts; the long
     // chunks' first blocks read the second's ahead, and the first blocks of
-    // steps of at most a cycle's rows (9 and 27) predict it. A decode step's
-    // blocks read the same rows, so the first block (the first layer)
-    // predicts the second's routes exactly (both have the same router) and
-    // reads them ahead.
+    // shorter steps predict it. At 256 experts and top 8, 95 and 96
+    // prompt rows straddle the single-round and long-scan boundary.
+    // Both decode blocks read the same rows and use the same router.
+    // The first predicts the second's routes exactly and reads them ahead.
     const StepPlan plans[] = {decodeStep(shape, 1), decodeStep(shape, 4), prefillStep(shape, 27),
                               prefillStep(shape, kMaximumRows), decodeStep(shape, 3), prefillStep(shape, 9),
-                              shortLanesStep(shape), decodeStep(shape, 2), prefillStep(shape, 64)};
+                              shortLanesStep(shape), decodeStep(shape, 2), prefillStep(shape, 64),
+                              prefillStep(shape, 95), prefillStep(shape, 96)};
     uint32_t index = 0;
     std::array<uint64_t, 2> rounds{};
     for (const StepPlan &step : plans)
       for (uint32_t block = 0; block < 2; ++block, ++index) {
-        rounds[step.lanes ? 1 : 0] += loadSteps(shape, step.plan.rows(), block == 0);
         const bool prefill = !step.lanes;
+        rounds[prefill ? 0 : 1] += loadSteps(shape, step.plan.rows(), block == 0, prefill);
         if (block == 0 || prefill) freshRows(backend, b, shape);
         const std::string label = formats + (prefill ? " prefill rows=" : " decode rows=") +
                                   std::to_string(step.plan.rows()) + " block " + std::to_string(block);
@@ -522,7 +525,7 @@ int streamedExperts(MetalBackend &backend, const MoeShape &shape, const std::fil
                (unsigned long long)counted.resume.count);
         ++failures;
       }
-    printf("%-26s streamed decode B1-4, prefill 9/27/64/263 over two blocks: %llu of %llu routed experts read in "
+    printf("%-26s streamed decode B1-4, prefill 9/27/64/95/96/263 over two blocks: %llu of %llu routed experts read in "
            "%llu rounds (ahead: prefill %llu, decode %llu of %llu), %.1f MiB read, bitwise the resident "
            "experts' %s\n",
            formats.c_str(), (unsigned long long)read, (unsigned long long)routed,

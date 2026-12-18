@@ -209,7 +209,10 @@ void testStreamableWeightsAreWhatLoads(const RuntimeResourcesConfig &config) {
       backend, root, config.model, {.expertMemoryBytes = weights.expertMinimumBytes, .readers = readers});
   require(streamed.expertStore() && streamed.expertStore()->stats().slots == kMoeExperts &&
               allocated(streamed) <= weights.loadedBytes + weights.expertMinimumBytes,
-          "the smallest store did not hold a layer's experts within its bytes");
+          "the smallest store did not hold a layer's experts within its bytes: " +
+              std::to_string(streamed.expertStore() ? streamed.expertStore()->stats().slots : 0) + " slots, " +
+              std::to_string(allocated(streamed)) + " bytes, planned " +
+              std::to_string(weights.loadedBytes + weights.expertMinimumBytes));
   const std::array<const model::LoadedModel *, 2> loads{&whole, &streamed};
   requireArenasPlannedFromTheFiles(backend, config, loads, 0);
   const ops::ExecutionPlans operators(backend.capabilities(),

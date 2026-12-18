@@ -41,7 +41,7 @@ constexpr uint32_t kNoSlot = UINT32_MAX;
 // what it takes on eighteen.
 constexpr uint64_t kAheadPieceBytes = 512 << 10;
 constexpr unsigned kAheadReaders = 4;
-// The rows a load stages its experts for in one round (Impl::cycleLoad),
+// The rows a decode load stages its experts for in one round,
 // predicting the next block's and keeping the GPU awake as a decode step's
 // load does: four lanes of a draft's block. On a 48 GB M5 Pro, staging for
 // 64 rows took 192 places of an expert from Qwen3.8-Flash-Next's expert
@@ -210,18 +210,32 @@ Geometry geometryOf(const StreamedBlocks &streamed, ops::MoeShape shape) {
   return g;
 }
 
-// The staging: the experts of a block kCycleRows rows may route, and at
-// least two places, of which a round of a load of more rows than those
-// stages one half.
+// The staging holds the experts kCycleRows rows may route, with at
+// least two places so a round can use one half and read into the other.
 Places stagingOf(const Geometry &g, ops::MoeShape shape) {
   return {g.placeBytes,
           static_cast<uint32_t>(std::max<uint64_t>(
               2, std::min<uint64_t>(shape.experts, uint64_t{kCycleRows} * shape.expertsPerToken)))};
 }
 
+// When staging already holds a whole block, a short prompt can load
+// in one round and predict the next block until the long-chunk scan
+// takes over. This widens just the router scratch, never the staging.
+uint64_t predictionRows(const ops::MoeShape &shape) {
+  if (uint64_t{kCycleRows} * shape.expertsPerToken < shape.experts) return kCycleRows;
+  return std::max<uint64_t>(kCycleRows, (kLongChunkRoutes * shape.experts - 1) / shape.expertsPerToken);
+}
+
+// Metal charges a multi-page buffer in whole pages. Count each of the
+// three prediction buffers separately, both here and when allocating it.
+uint64_t predictionBufferBytes(const ops::MoeShape &shape, uint64_t perRow) {
+  const uint64_t bytes = predictionRows(shape) * perRow * sizeof(float);
+  return bytes <= kHostPageBytes ? bytes : alignUp(bytes);
+}
+
 uint64_t fixedBytesOf(const Geometry &g, uint32_t blocks, ops::MoeShape shape) {
   const uint64_t prediction =
-      uint64_t{kCycleRows} * (shape.routerWidth() + 2ULL * shape.routesPerToken()) * sizeof(float);
+      predictionBufferBytes(shape, shape.routerWidth()) + 2 * predictionBufferBytes(shape, shape.routesPerToken());
   return stagingOf(g, shape).bytes() + g.metadataBytes +
          2 * uint64_t{blocks} * shape.experts * sizeof(uint32_t) +
          uint64_t{shape.experts} * (sizeof(uint32_t) + 3 * g.sourcePlanes * sizeof(uint64_t)) + 4 * sizeof(uint32_t) +
@@ -348,12 +362,7 @@ struct ExpertStore::Impl {
   void load(uint32_t block, LoadUse use, uint32_t rows, bool predicted, std::span<const PartTiles> parts,
             uint32_t round, uint32_t rounds, const RoutedRows &routed);
   void route(uint32_t block, std::span<const std::span<const MoeTileDescriptor>> parts, uint32_t rows,
-             ExpertStoreStats::Use &use);
-  // Whether a load of `rows` rows is at most kCycleRows: the staging
-  // holds the experts they may route (stagingOf), the prediction's buffers
-  // their rows, and the reads of so few experts end within about a
-  // millisecond.
-  [[nodiscard]] static bool cycleLoad(uint32_t rows) noexcept { return rows <= kCycleRows; }
+             LoadUse loadUse);
   // Whether a load of `rows` rows is a long chunk's, which routes nearly
   // every expert of its block.
   [[nodiscard]] bool longChunk(uint32_t rows) const noexcept {
@@ -362,11 +371,6 @@ struct ExpertStore::Impl {
   // The experts a load of `rows` rows may route.
   [[nodiscard]] uint64_t routable(uint32_t rows) const noexcept {
     return std::min<uint64_t>(shape.experts, uint64_t{rows} * shape.expertsPerToken);
-  }
-  // The places a round of a load of `rows` rows stages: every place for a
-  // cycle's load, which they hold, else half of them.
-  [[nodiscard]] uint32_t roundPlaces(uint32_t rows) const noexcept {
-    return cycleLoad(rows) ? places.count : places.count / 2;
   }
   [[nodiscard]] bool streams(uint32_t block) const noexcept { return sizes[blocks[block].size].streams; }
   // Adds to `reads` a group of the experts from `expert` on at the places
@@ -520,6 +524,8 @@ struct ExpertStore::Impl {
   std::vector<std::span<const MoeTileDescriptor>> partTiles;
   // The load that last routed each expert of the block being loaded.
   std::vector<uint64_t> routedIn;
+  // Per-expert route counts for prompts that mix popular and rare experts.
+  std::vector<uint32_t> routeCounts;
   std::string failure;
   ExpertStoreStats counters;
   // The staging and tables (fixedBytes), which counters' bytes count.
@@ -554,10 +560,26 @@ void ExpertStore::Impl::evict(Size &size, uint32_t slot) {
 // resident keep their slots, and the others claim one each, in expert order
 // (stage reads consecutive experts together).
 void ExpertStore::Impl::route(uint32_t index, std::span<const std::span<const MoeTileDescriptor>> parts,
-                              uint32_t rows, ExpertStoreStats::Use &use) {
+                              uint32_t rows, LoadUse loadUse) {
+  ExpertStoreStats::Use &use = counters.uses[static_cast<size_t>(loadUse)];
   Block &block = blocks[index];
   Size &size = sizes[block.size];
   const bool chunk = longChunk(rows);
+  // A prompt can touch most of a block well before the long scan.
+  // Keep promoting its common experts, but treat experts routed less
+  // than the uniform mean as scan traffic. Tiles of one expert can be
+  // split across a load's parts. Decode keeps ordinary ARC recency.
+  const uint64_t routes = uint64_t{rows} * shape.expertsPerToken;
+  const bool mixed = loadUse == LoadUse::Prefill && !chunk && routes > shape.experts;
+  if (mixed) {
+    routeCounts.assign(shape.experts, 0);
+    for (const auto tiles : parts)
+      for (const MoeTileDescriptor &tile : tiles)
+        if (tile.expert < shape.experts) routeCounts[tile.expert] += tile.rows;
+  }
+  const auto scan = [&](uint32_t expert) {
+    return chunk || (mixed && uint64_t{routeCounts[expert]} * shape.experts < routes);
+  };
   ++serial;
   pendingBlock = index;
   // Every routed expert's slot, for the passes after the load.
@@ -570,7 +592,7 @@ void ExpertStore::Impl::route(uint32_t index, std::span<const std::span<const Mo
       routedIn[expert] = serial;
       ++use.routed;
       if (const uint32_t slot = block.slot[expert]; slot != kNoSlot) {
-        size.recycling.touch(slot, serial, chunk);
+        size.recycling.touch(slot, serial, scan(expert));
         loadTable[expert] = slot;
         continue;
       }
@@ -580,7 +602,7 @@ void ExpertStore::Impl::route(uint32_t index, std::span<const std::span<const Mo
   std::ranges::sort(pending);
   uint32_t *table = static_cast<uint32_t *>(tables.contents()) + uint64_t{index} * shape.experts;
   for (auto &[expert, slot] : pending) {
-    slot = size.recycling.claim(uint64_t{index} << 32 | expert, serial, chunk);
+    slot = size.recycling.claim(uint64_t{index} << 32 | expert, serial, scan(expert));
     evict(size, slot);
     size.ownerBlock[slot] = index;
     size.ownerExpert[slot] = expert;
@@ -1152,7 +1174,7 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, boo
           throw std::runtime_error("a MoE block's tiles are out of bounds");
         partTiles.push_back({descriptors, counted->tiles});
       }
-      route(index, partTiles, rows, use);
+      route(index, partTiles, rows, loadUse);
       ++use.loads;
     } else if (pendingBlock != index) {
       throw std::logic_error("an expert load's round follows another block's load");
@@ -1163,7 +1185,7 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, boo
     }
     // The read-ahead halts: its readers take no more pieces.
     if (ahead.batch) readers->halt(*ahead.batch);
-    stage(index, roundPlaces(rows), use);
+    stage(index, rounds == 1 ? places.count : places.count / 2, use);
     // Once the round is staged, what comes next is read ahead while the GPU
     // repacks it: the load's experts still waiting, else the next block's
     // likely experts.
@@ -1343,8 +1365,7 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
   impl.loadTables = backend.allocateBuffer(tableBytes, metal::BufferStorage::Shared, "experts/load-slot-tables");
   std::memset(impl.loadTables.contents(), 0, tableBytes);
   const auto predictionBuffer = [&](uint64_t perRow, const char *label) {
-    return backend.allocateBuffer(uint64_t{kCycleRows} * perRow * sizeof(float),
-                                  metal::BufferStorage::Shared, label);
+    return backend.allocateBuffer(predictionBufferBytes(shape, perRow), metal::BufferStorage::Shared, label);
   };
   impl.predictionScores = predictionBuffer(shape.routerWidth(), "experts/prediction-scores");
   impl.predictionRoutes = predictionBuffer(shape.routesPerToken(), "experts/prediction-routes");
@@ -1421,17 +1442,15 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
     tiles.push_back({part.buffers->scratch.tileDescriptors, part.buffers->scratch.tileCount});
   }
   const uint64_t routable = impl.routable(rows);
-  const uint64_t perRound = impl.roundPlaces(rows);
+  const bool singleRound = rows <= kCycleRows ||
+                           (use == LoadUse::Prefill && parts.size() == 1 && rows <= predictionRows(shape));
+  const uint64_t perRound = singleRound ? impl.places.count : impl.places.count / 2;
   const uint32_t rounds = static_cast<uint32_t>((routable + perRound - 1) / perRound);
-  // A cycle's load predicts the next block's routes, when its experts
-  // stream: that block's routing of this block's input, over the rows the
-  // step routes.
-  const bool cycle = Impl::cycleLoad(rows);
-  const bool predicted = cycle && block + 1 < impl.blocks.size() && impl.streams(block + 1);
+  // Predict the next block's routes from this block's input.
+  const bool predicted = singleRound && block + 1 < impl.blocks.size() && impl.streams(block + 1);
   Impl::RoutedRows routed;
   if (predicted) {
-    // Only prompts of more than a chunk's rows, which a cycle's load never
-    // holds, take more than one step.
+    // A prediction uses the input and row mask of one step.
     if (parts.size() != 1) throw std::invalid_argument("an expert load that predicts serves one step");
     const ops::MoeBuffers &step = *parts.front().buffers;
     routed = {step.lanes, step.laneRows};
@@ -1440,10 +1459,9 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
                         impl.predictionRoutes, impl.predictionWeights, rows, shape,
                         parts.front().plan->configuration().ggufRouterTile);
   }
-  // A cycle's loads keep the GPU awake: a decode step's come about every
-  // millisecond and most end within one, about as long as an idle GPU takes
-  // to come back to full speed; a longer prefill chunk's read for tens of ms.
-  const metal::HostStepGpu gpu = cycle ? metal::HostStepGpu::Awake : metal::HostStepGpu::Idle;
+  // Avoid a GPU wakeup at each layer of a decode step or short prompt.
+  // Longer prompts overlap reads with much more GPU work.
+  const metal::HostStepGpu gpu = singleRound ? metal::HostStepGpu::Awake : metal::HostStepGpu::Idle;
   const auto timed = [impl = impl_, use](const metal::HostStepTiming &timing) {
     Impl::StepTimes &times = impl->stepTimes[static_cast<size_t>(use)];
     const auto nanoseconds = [](double seconds) { return uint64_t(seconds * 1e9); };
