@@ -408,6 +408,8 @@ struct DoneEvent {
   // engine's own: the SSD cache's quota, or memory a lone lane could not
   // grow past (engine::EngineEventSink::completed).
   bool bounded = false;
+  // Optional compact JSON telemetry payload (omitted on wire when empty).
+  std::string interoceptionJson{};
 
   bool operator==(const DoneEvent &) const = default;
 };

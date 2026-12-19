@@ -21,7 +21,7 @@ from .diagnostics import print_status
 from .errors import APIError, CapacityError, ConstraintError, ContextLengthError
 from .latency import RequestLatency
 from .metrics import metrics_dict
-from .output import SPELLED_TAG_MARK, StopSearch, mark_spelled_tags
+from .output import ReasoningSplitter, SPELLED_TAG_MARK, StopSearch, mark_spelled_tags
 from .tool_schema import MAX_NAME_LENGTH, ToolPolicy, offers_calls
 
 # Engine outcomes whose message the engine words from its own limits and
@@ -137,6 +137,52 @@ class ReasoningRequest:
     template: str | None = None
 
 
+def _parse_interoception(raw: str) -> dict | None:
+    if not raw:
+        return None
+    try:
+        parsed = json_codec.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _published_reasoning_open(streamer, chat_format, thinking: bool, may_call_tools: bool) -> bool:
+    """Whether reasoning remained open in text actually published past stop truncation."""
+    published = getattr(streamer, "published", None)
+    if published is None or chat_format is None:
+        return bool(streamer.reasoning_open(chat_format, thinking, may_call_tools))
+    splitter = ReasoningSplitter(thinking, may_call_tools, chat_format)
+    for chunk in published:
+        splitter.put(chunk)
+    splitter.finish()
+    return bool(splitter.reasoning)
+
+
+def _filter_stop_truncated_interoception(
+    interoception: dict | None,
+    stop_sequence: str | None,
+    streamer,
+    chat_format,
+    thinking: bool,
+    may_call_tools: bool,
+) -> dict | None:
+    if interoception is None or stop_sequence is None:
+        return interoception
+    if _published_reasoning_open(streamer, chat_format, thinking, may_call_tools):
+        return None
+    published_reasoning = streamer.count_reasoning_tokens(
+        chat_format, thinking, may_call_tools
+    )
+    reasoning_open = streamer.reasoning_open(
+        chat_format, thinking, may_call_tools
+    )
+    reported_think = interoception.get("think_tokens")
+    if reasoning_open or not isinstance(reported_think, int) or reported_think > published_reasoning:
+        return None
+    return interoception
+
+
 @dataclass
 class NativeResult:
     reason: str
@@ -157,6 +203,7 @@ class NativeResult:
     # The engine ended the response at a bound of its own, short of
     # max_new_tokens: what the SSD cache or memory holds of its context.
     bounded: bool = False
+    interoception: dict | None = None
 
     @functools.cached_property
     def metrics(self):
@@ -301,6 +348,7 @@ class CallbackStreamer:
         # The text sent, as the tokens decode, and the text a stop sequence
         # may yet begin in, each piece whether it is a tag's.
         self.emitted = []
+        self.published = []
         self.pending = collections.deque()
         self.pending_length = 0
         self.stop_sequence = None
@@ -325,12 +373,14 @@ class CallbackStreamer:
         else:
             text, self.unmarked = mark_spelled_tags(self.unmarked + text, self.spelled)
         if text:
+            self.published.append(text)
             self.callback(text)
 
     def _flush(self):
         """Send the end of the output held for a tag it might have begun."""
         text, self.unmarked = self.unmarked, ""
         if text:
+            self.published.append(text)
             self.callback(text)
 
     def _send_pending(self, length, stop=False):
@@ -1710,6 +1760,14 @@ class NativeBackend:
                 accepted_draft_tokens=done.accepted_draft_tokens,
                 draft_cycles=done.draft_cycles,
                 bounded=done.bounded,
+                interoception=_filter_stop_truncated_interoception(
+                    _parse_interoception(done.interoception_json),
+                    stop_sequence,
+                    state.streamer,
+                    job.chat_format,
+                    job.thinking,
+                    job.may_call_tools,
+                ),
             )
             if job.latency is not None:
                 latency = result.metrics["request_latency"]

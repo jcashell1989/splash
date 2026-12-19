@@ -360,3 +360,13 @@ kernel void hyper_connection_stream_mean(device const float *streams [[buffer(0)
   for (uint s = 0; s < p.streams; ++s) sum += x[s * p.hidden];
   destination[ulong(p.row + row) * p.stride + p.column + d] = bfloat(sum / float(p.streams));
 }
+
+// Raw fp32 copy of rows of width stream values for interoception capture.
+kernel void hyper_connection_copy_streams(device const float *streams [[buffer(0)]],
+                                          device float *destination [[buffer(1)]],
+                                          constant HyperStreamCopyParams &p [[buffer(2)]],
+                                          uint index [[thread_position_in_grid]]) {
+  const ulong total = ulong(p.rows) * p.width;
+  if (ulong(index) >= total) return;
+  destination[index] = streams[index];
+}

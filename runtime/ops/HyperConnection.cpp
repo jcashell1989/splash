@@ -189,4 +189,16 @@ void HyperConnection::addLoopMixer(metal::CommandGraph &graph, metal::MetalBuffe
             {rows, 1, 1}, {kThreads, 1, 1});
 }
 
+void HyperConnection::addStreamCopy(metal::CommandGraph &graph, metal::MetalBuffer streams,
+                                    metal::MetalBuffer destination, uint32_t rows, uint32_t width) {
+  if (!rows || !width) throw std::invalid_argument("invalid stream copy shape");
+  const uint64_t bytes = uint64_t{rows} * width * sizeof(float);
+  requireBytes(streams, bytes, "stream copy source");
+  requireBytes(destination, bytes, "stream copy destination");
+  const HyperStreamCopyParams params{rows, width};
+  const uint64_t total = uint64_t{rows} * width;
+  graph.add("hyper_connection_copy_streams", {std::move(streams), std::move(destination)}, params,
+            {(total + kThreads - 1) / kThreads, 1, 1}, {kThreads, 1, 1});
+}
+
 } // namespace splash::ops

@@ -2050,6 +2050,7 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
       // model-rejected request must not publish cache state or emit output
       // when that command drains; the states it captured go back to the
       // model's pool.
+      model_.discardInteroception(active.request.id);
       schedulerResults.push_back({active.request.id,
                                   result.consumedPromptTokens, true,
                                   result.nextDecodeStage});
@@ -2112,6 +2113,7 @@ void Engine::apply(const Pending &command, std::span<const ModelStepResult> resu
       decodeGap(active, sample, now);
     }
     if (plan.kind == WorkKind::Decode) {
+      model_.commitInteroception(active.request.id, static_cast<uint32_t>(result.outputTokens.size()));
       draftedTokens += result.draftedTokens;
       acceptedDraftTokens += result.acceptedDraftTokens;
       active.speculation.draftedTokens += result.draftedTokens;
@@ -2479,9 +2481,11 @@ void Engine::finish(Request &active, EngineFinishReason reason,
   // lane's at the wall.
   const bool bounded =
       reason == EngineFinishReason::Length && completionTokens < active.request.maxNewTokens;
+  const std::string interoceptionJson =
+      reason != EngineFinishReason::Cancelled ? model_.takeInteroceptionJson(active.request.id) : std::string{};
   events_.completed(active.request.id, reason, bounded, active.promptTokens,
                     completionTokens, active.deduplicatedKvTokens, optionLogits,
-                    active.speculation);
+                    active.speculation, interoceptionJson);
   if (reason != EngineFinishReason::Cancelled)
     ++counters_.completed;
   const bool staged = reason != EngineFinishReason::Cancelled && saveStagedReply(active);

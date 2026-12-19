@@ -13,6 +13,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <vector>
 
 namespace splash {
 struct ModelRequest;
@@ -69,6 +70,8 @@ public:
   static constexpr uint32_t maxExternalProposals = 7;
   static constexpr uint32_t imagePatchPixels = 14;
   static constexpr uint32_t expertLayers = 29;
+  static constexpr uint32_t layerCount = 44;
+  static constexpr uint32_t streamWidth = 3 * 3072;
   static bool isResidentRoot(const std::filesystem::path &root);
   static bool trunkIsQ8(const std::filesystem::path &directory);
   static void inspect(const std::filesystem::path &directory, bool vision);
@@ -97,6 +100,9 @@ public:
   void reset(bool predict = false, uint32_t lane = 0);
   void prepareImages(const ModelRequest &request, uint32_t lane = 0);
   void dropImages(uint32_t lane = 0);
+  [[nodiscard]] bool setCaptureLayers(std::vector<uint32_t> canonicalLayers);
+  [[nodiscard]] const float *capturedStreamRow(size_t captureIndex, uint32_t lane,
+                                               uint32_t rowOffset = 0) const noexcept;
   using DraftOptions = NemoDraftOptions;
   using LaneSubmit = NemoLaneSubmit;
   enum class Phase { Prefill, Decode };

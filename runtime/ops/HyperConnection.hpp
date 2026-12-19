@@ -109,6 +109,9 @@ struct HyperConnection final {
   static void addLoopEntry(metal::CommandGraph &graph, const HyperLoopEntry &entry, HyperShape shape, uint32_t rows);
   static void addLoopMixer(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer delta,
                            metal::MetalBuffer kappa, metal::MetalBuffer gamma, HyperShape shape, uint32_t rows);
+  // Raw fp32 copy of residual streams into a shared capture buffer (decode/verify).
+  static void addStreamCopy(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer destination,
+                            uint32_t rows, uint32_t width);
 };
 
 } // namespace splash::ops

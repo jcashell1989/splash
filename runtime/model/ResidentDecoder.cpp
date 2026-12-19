@@ -2,6 +2,7 @@
 #include "model/LookupProposals.hpp"
 
 #include "AwakeClock.hpp"
+#include "StderrLine.hpp"
 #include "metal/abi/LatentExperts.h"
 #include "metal/abi/SparseSelect.h"
 
@@ -86,6 +87,7 @@ struct ResidentDecoder::Sequence final {
         thinking(!request.prompt.empty() && request.prompt.back() == kThink),
         images(!request.images.empty()), scoreTokens(request.scoreTokens.begin(), request.scoreTokens.end()) {
     if (request.thinkingBudget) budget = *request.thinkingBudget;
+    interoception.inThink = thinking;
   }
 
   SamplingParameters sampling;
@@ -100,6 +102,13 @@ struct ResidentDecoder::Sequence final {
   std::unordered_map<uint32_t, uint32_t> counts;
   std::optional<uint32_t> pendingToken;
   std::optional<uint32_t> lane;
+  struct PendingObs {
+    uint32_t tokenId = 0;
+    bool stopsThinking = false;
+    std::vector<float> row;
+  };
+  InteroceptionState interoception;
+  std::vector<PendingObs> pendingObs;
 
   bool hasPenalties() const {
     return sampling.presencePenalty || sampling.frequencyPenalty || sampling.repetitionPenalty != 1;
@@ -117,8 +126,13 @@ struct ResidentDecoder::Sequence final {
     return thinking && budget && generated + lookahead >= budget->tokens;
   }
 
+  bool closesThinkingToken(uint32_t token) const {
+    return token == kEndThink ||
+           (budget && ((!budget->end.empty() && token == budget->end.back()) || token == budget->alsoEnds));
+  }
+
   bool stopsThinking(uint32_t token) const {
-    return thinking && (token == kEndThink || (budget && (token == budget->end.back() || token == budget->alsoEnds)));
+    return thinking && closesThinkingToken(token);
   }
 
   bool predicts() const {
@@ -472,6 +486,15 @@ ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesy
       model_(backend, directory, context, commandRows_, imagePatches, lanes, quantizeTrunk, expertStreaming),
       laneOwner_(lanes) {
   telemetry_.visionArenaBytes = model_.visionArenaBytes();
+  interoceptionHook_ = InteroceptionHook::fromEnv(NemoChonk::streamWidth);
+  if (interoceptionHook_) {
+    const uint32_t layer = interoceptionHook_->layer();
+    if (layer == 0 || layer >= NemoChonk::layerCount || !model_.setCaptureLayers({layer})) {
+      writeStderrLine("samira interoception hook: canonical layer " + std::to_string(layer) +
+                      " unavailable in loaded NemoChonk checkpoint; disabling hook");
+      interoceptionHook_.reset();
+    }
+  }
 }
 
 ResidentDecoder::~ResidentDecoder() = default;
@@ -544,6 +567,58 @@ StateAdmission ResidentDecoder::resume(const ModelRequest &request) {
   laneOwner_[lane] = request.id;
   sequence.lane = lane;
   return {.lane = lane};
+}
+
+void ResidentDecoder::stageDecodeRow(Sequence &s, uint32_t lane, uint32_t rowOffset, uint32_t tokenId) {
+  if (!interoceptionHook_) return;
+  Sequence::PendingObs obs;
+  obs.tokenId = tokenId;
+  obs.stopsThinking = s.closesThinkingToken(tokenId);
+  if (const float *row = model_.capturedStreamRow(0, lane, rowOffset)) {
+    obs.row.assign(row, row + NemoChonk::streamWidth);
+  }
+  s.pendingObs.push_back(std::move(obs));
+}
+
+void ResidentDecoder::commitInteroception(uint64_t requestId, uint32_t publishedTokens) {
+  if (!interoceptionHook_) return;
+  auto it = sequences_.find(requestId);
+  if (it == sequences_.end()) return;
+  auto &s = *it->second;
+  const size_t n = std::min<size_t>(publishedTokens, s.pendingObs.size());
+  for (size_t i = 0; i < n; ++i) {
+    const auto &obs = s.pendingObs[i];
+    if (!s.interoception.inThink) {
+      if (obs.tokenId == kThink) s.interoception.inThink = true;
+      continue;
+    }
+    if (obs.stopsThinking) {
+      s.interoception.inThink = false;
+      continue;
+    }
+    if (obs.row.size() == NemoChonk::streamWidth) {
+      interoceptionHook_->observeToken(s.interoception, obs.row.data(), obs.tokenId, kEndThink, obs.stopsThinking);
+    }
+  }
+  s.pendingObs.clear();
+}
+
+void ResidentDecoder::discardInteroception(uint64_t requestId) {
+  auto it = sequences_.find(requestId);
+  if (it == sequences_.end()) return;
+  it->second->pendingObs.clear();
+}
+
+std::string ResidentDecoder::takeInteroceptionJson(uint64_t requestId) {
+  if (!interoceptionHook_) return {};
+  auto it = sequences_.find(requestId);
+  if (it == sequences_.end()) return {};
+  auto &s = *it->second;
+  s.pendingObs.clear();
+  std::string json = interoceptionHook_->finalizeJson(s.interoception);
+  s.interoception.reset();
+  s.interoception.inThink = false;
+  return json;
 }
 
 void ResidentDecoder::end(uint64_t id) {
@@ -731,6 +806,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     bool sampledMtp;
     uint32_t draftMask;
     bool isLookup;
+    uint32_t rootToken;
     std::array<uint32_t, NemoChonk::maxExternalProposals> lookupTokens;
   };
   std::vector<ContinuingLane> continuing;
@@ -831,7 +907,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     }
     batch.push_back({c.lane, submitTokens, true, item.pageTable, count, draftOptions, extCount});
     active.push_back({c.itemIndex, c.requestId, c.lane, totalProps, gpuArgmax, gpuFilter, sampledMtp,
-                      draftOptions.allowMask, extCount > 0, lookupToks});
+                      draftOptions.allowMask, extCount > 0, submitTokens[0], lookupToks});
   }
   if (!batch.empty()) {
     step->command = model_.submitBatch(batch, std::move(completion), NemoChonk::Phase::Decode);
@@ -853,6 +929,8 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
           } else {
             model_.finishStep(e.lane, true);
           }
+          s.pendingObs.clear();
+          stageDecodeRow(s, e.lane, 0, e.rootToken);
           continue;
         }
         r.draftedTokens = e.count;
@@ -940,6 +1018,14 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
           }
         }
         if (!e.isLookup && r.failure.empty() && !r.finished) s.noteMtpAcceptance(e.count, r.acceptedDraftTokens);
+        s.pendingObs.clear();
+        stageDecodeRow(s, e.lane, 0, e.rootToken);
+        for (uint32_t k = 1; k <= r.acceptedDraftTokens && k < r.outputTokens.size(); ++k) {
+          // Match non-speculative length-limit semantics: the terminal token at
+          // s.generated == s.limit has no follow-up decode row without speculation.
+          if (k == r.acceptedDraftTokens && s.generated >= s.limit) break;
+          stageDecodeRow(s, e.lane, k, r.outputTokens[k]);
+        }
         model_.commit(r.acceptedDraftTokens, e.lane, copyBonusLogits);
       }
     };

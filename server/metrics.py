@@ -351,7 +351,7 @@ def prometheus_metrics(status):
 
 
 def usage_dict(result, job):
-    return {
+    usage = {
         "prompt_tokens": result.prompt_tokens,
         "completion_tokens": result.completion_tokens,
         "total_tokens": result.prompt_tokens + result.completion_tokens,
@@ -361,6 +361,9 @@ def usage_dict(result, job):
         },
         "completion_tokens_details": {"reasoning_tokens": job.reasoning_tokens},
     }
+    if result.interoception is not None and job.reasoning_tokens > 0:
+        usage["interoception"] = result.interoception
+    return usage
 
 
 def timings_dict(result):

@@ -70,3 +70,12 @@ struct HyperStreamMeanParams {
 
 static_assert(sizeof(HyperStreamMeanParams) == 24,
               "hyper-connection stream mean parameters are 24 bytes on both sides");
+
+// Raw fp32 copy of rows of width values from streams into a shared capture buffer.
+struct HyperStreamCopyParams {
+  uint32_t rows;
+  uint32_t width;
+};
+
+static_assert(sizeof(HyperStreamCopyParams) == 8,
+              "hyper-connection stream copy parameters are 8 bytes on both sides");
