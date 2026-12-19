@@ -370,3 +370,96 @@ kernel void hyper_connection_copy_streams(device const float *streams [[buffer(0
   if (ulong(index) >= total) return;
   destination[index] = streams[index];
 }
+
+// In-place per-lane, per-stream persona steering on fp32 streams [rows][streams][hidden].
+// One threadgroup of kRowThreads threads per row; zero writes when |gain| <= 1e-6.
+kernel void hyper_connection_persona_steer(device float *streams [[buffer(0)]],
+                                           device const float *delta [[buffer(1)]],
+                                           constant HyperPersonaSteerParams &p [[buffer(2)]],
+                                           uint row [[threadgroup_position_in_grid]],
+                                           uint tid [[thread_index_in_threadgroup]],
+                                           uint lane_id [[thread_index_in_simdgroup]],
+                                           uint sg [[simdgroup_index_in_threadgroup]]) {
+  if (row >= p.rows || p.streams == 0 || p.streams > kStreams || p.hidden == 0 || p.lanes == 0) return;
+  const uint max_lanes = min(p.lanes, uint(SPLASH_MAXIMUM_BATCH_WIDTH));
+  float gain = 0.0f;
+  bool matched = false;
+  for (uint l = 0; l < max_lanes; ++l) {
+    if (row >= p.lane_first[l] && row - p.lane_first[l] < p.lane_rows[l]) {
+      gain = p.lane_gains[l];
+      matched = true;
+      break;
+    }
+  }
+  if (!matched || !isfinite(gain) || fabs(gain) <= 1e-6f) return;
+
+  const uint width = p.streams * p.hidden;
+  device float *x = streams + ulong(row) * width;
+
+  if (p.norm_mode != 0u && p.rms_preserving == 0u) {
+    for (uint s = 0; s < p.streams; ++s) {
+      const uint base = s * p.hidden;
+      for (uint d = tid; d < p.hidden; d += kRowThreads) {
+        x[base + d] = x[base + d] + gain * delta[base + d];
+      }
+    }
+    return;
+  }
+
+  threadgroup float scratch[kStreams * kSimdgroups];
+
+  float sum_sq[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
+  for (uint s = 0; s < p.streams; ++s) {
+    const uint base = s * p.hidden;
+    float local_sq = 0.0f;
+    for (uint d = tid; d < p.hidden; d += kRowThreads) {
+      const float v = x[base + d];
+      local_sq += v * v;
+    }
+    sum_sq[s] = local_sq;
+  }
+  reduce_streams(sum_sq, p.streams, scratch, lane_id, sg);
+
+  float orig_rms[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float scale[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
+  for (uint s = 0; s < p.streams; ++s) {
+    const float orig_norm = sqrt(sum_sq[s] + 1e-8f);
+    orig_rms[s] = sqrt(sum_sq[s] / float(p.hidden) + 1e-8f);
+    scale[s] = (p.norm_mode == 0u) ? (gain * orig_norm) : gain;
+  }
+
+  if (p.rms_preserving == 0u) {
+    for (uint s = 0; s < p.streams; ++s) {
+      const uint base = s * p.hidden;
+      const float sc = scale[s];
+      for (uint d = tid; d < p.hidden; d += kRowThreads) {
+        x[base + d] = x[base + d] + sc * delta[base + d];
+      }
+    }
+    return;
+  }
+
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float new_sum_sq[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
+  for (uint s = 0; s < p.streams; ++s) {
+    const uint base = s * p.hidden;
+    const float sc = scale[s];
+    float local_new_sq = 0.0f;
+    for (uint d = tid; d < p.hidden; d += kRowThreads) {
+      const float y = x[base + d] + sc * delta[base + d];
+      local_new_sq += y * y;
+    }
+    new_sum_sq[s] = local_new_sq;
+  }
+  reduce_streams(new_sum_sq, p.streams, scratch, lane_id, sg);
+
+  for (uint s = 0; s < p.streams; ++s) {
+    const uint base = s * p.hidden;
+    const float sc = scale[s];
+    const float new_rms = sqrt(new_sum_sq[s] / float(p.hidden) + 1e-8f);
+    const float factor = orig_rms[s] / new_rms;
+    for (uint d = tid; d < p.hidden; d += kRowThreads) {
+      x[base + d] = (x[base + d] + sc * delta[base + d]) * factor;
+    }
+  }
+}

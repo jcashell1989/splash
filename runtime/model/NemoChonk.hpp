@@ -21,6 +21,7 @@ struct ModelRequest;
 
 namespace splash::model {
 
+class PersonaSteeringHook;
 class WeightMemory;
 
 struct NemoDraftOptions final {
@@ -71,7 +72,9 @@ public:
   static constexpr uint32_t imagePatchPixels = 14;
   static constexpr uint32_t expertLayers = 29;
   static constexpr uint32_t layerCount = 44;
-  static constexpr uint32_t streamWidth = 3 * 3072;
+  static constexpr uint32_t streamCount = 3;
+  static constexpr uint32_t streamHidden = 3072;
+  static constexpr uint32_t streamWidth = streamCount * streamHidden;
   static bool isResidentRoot(const std::filesystem::path &root);
   static bool trunkIsQ8(const std::filesystem::path &directory);
   static void inspect(const std::filesystem::path &directory, bool vision);
@@ -100,9 +103,11 @@ public:
   void reset(bool predict = false, uint32_t lane = 0);
   void prepareImages(const ModelRequest &request, uint32_t lane = 0);
   void dropImages(uint32_t lane = 0);
-  [[nodiscard]] bool setCaptureLayers(std::vector<uint32_t> canonicalLayers);
+  [[nodiscard]] bool setCaptureLayers(std::vector<uint32_t> canonicalLayers, uint32_t prefillRowCap = 0);
   [[nodiscard]] const float *capturedStreamRow(size_t captureIndex, uint32_t lane,
                                                uint32_t rowOffset = 0) const noexcept;
+  [[nodiscard]] bool setPersonaHook(const PersonaSteeringHook *hook);
+  void setLaneSteerGain(uint32_t lane, float gain);
   using DraftOptions = NemoDraftOptions;
   using LaneSubmit = NemoLaneSubmit;
   enum class Phase { Prefill, Decode };

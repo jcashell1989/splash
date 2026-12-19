@@ -327,5 +327,67 @@ class SamiraHooksTests(unittest.TestCase):
                 )
             )
 
+    def test_compile_persona_npz_valid_and_prepare_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            npz = Path(tmp) / "persona.npz"
+            hdim = 24
+            vec14 = np.ones((hdim,), dtype=np.float32)
+            vec24 = np.linspace(-1.0, 1.0, hdim, dtype=np.float32)
+            meta = {
+                "operator": "rms_preserving",
+                "norm_mode": "relative",
+                "scope": "dual_phase",
+                "think_scale": 0.45,
+                "reply_scale": 1.0,
+                "layers": [14, 24],
+            }
+            np.savez(
+                npz,
+                meta_json=np.array(json.dumps(meta)),
+                L14_vec=vec14,
+                L14_scale=np.array(0.10, dtype=np.float32),
+                L24_vec=vec24,
+                L24_scale=np.array(0.08, dtype=np.float32),
+            )
+            raw = samira_hooks.compile_persona_npz(npz)
+            magic, ver, dim, norm_mode, rms_pres, scope, think_s, reply_s, n_layers = struct.unpack_from(
+                "<4sIIIIIffI", raw, 0
+            )
+            self.assertEqual((magic, ver, dim, norm_mode, rms_pres, scope, n_layers), (b"SMPR", 1, hdim, 0, 1, 0, 2))
+            self.assertAlmostEqual(think_s, 0.45, places=5)
+            self.assertAlmostEqual(reply_s, 1.0, places=5)
+
+            env = samira_hooks.prepare_engine_env({"SPLASH_PERSONA_VECTOR": str(npz)})
+            self.assertIn("SPLASH_PERSONA_BIN", env)
+            self.assertTrue(Path(env["SPLASH_PERSONA_BIN"]).is_file())
+
+    def test_compile_persona_npz_rejects_excessive_scale_and_bad_meta(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "bad_scale.npz"
+            meta = {"operator": "rms_preserving", "norm_mode": "relative", "scope": "dual_phase", "layers": [14]}
+            np.savez(
+                bad,
+                meta_json=np.array(json.dumps(meta)),
+                L14_vec=np.ones((12,), dtype=np.float32),
+                L14_scale=np.array(0.50, dtype=np.float32),  # exceeds 0.35 relative layer cap
+            )
+            with self.assertRaises(ValueError):
+                samira_hooks.compile_persona_npz(bad)
+
+            # Large finite float32 vector (~1e20) must normalize cleanly in float64 rather than zeroing out
+            large = Path(tmp) / "large_norm.npz"
+            meta_ok = {"operator": "rms_preserving", "norm_mode": "relative", "scope": "dual_phase", "layers": [14]}
+            np.savez(
+                large,
+                meta_json=np.array(json.dumps(meta_ok)),
+                L14_vec=np.full((12,), 1e20, dtype=np.float32),
+                L14_scale=np.array(0.10, dtype=np.float32),
+            )
+            raw = samira_hooks.compile_persona_npz(large)
+            hdr_sz = struct.calcsize("<4sIIIIIffI")
+            delta = np.frombuffer(raw[hdr_sz + 4 :], dtype="<f4")
+            self.assertAlmostEqual(float(np.linalg.norm(delta)), 0.10, places=5)
+
+
 if __name__ == "__main__":
     unittest.main()

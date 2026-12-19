@@ -1,5 +1,7 @@
 #pragma once
 
+#include "metal/abi/ExecutionGeometry.h"
+
 // Parameters of the hyper-connection kernels (kernels/shared/hyper_connection.metal,
 // ops/HyperConnection.cpp): a residual of `streams` parallel streams of
 // `hidden` fp32 values per row, which a mix normalizes, gates by a low-rank
@@ -79,3 +81,23 @@ struct HyperStreamCopyParams {
 
 static_assert(sizeof(HyperStreamCopyParams) == 8,
               "hyper-connection stream copy parameters are 8 bytes on both sides");
+
+// In-place per-lane, per-stream residual steering on fp32 streams
+// (hyper_connection_persona_steer): rows of `streams` parallel streams of
+// `hidden` fp32 values, steered by per-lane gain (relative to each stream's L2
+// norm when norm_mode == 0, absolute when 1) and per-stream RMS-preserved when
+// rms_preserving != 0.
+struct HyperPersonaSteerParams {
+  uint32_t rows;
+  uint32_t streams;
+  uint32_t hidden;
+  uint32_t lanes;
+  uint32_t norm_mode;
+  uint32_t rms_preserving;
+  uint32_t lane_first[SPLASH_MAXIMUM_BATCH_WIDTH];
+  uint32_t lane_rows[SPLASH_MAXIMUM_BATCH_WIDTH];
+  float lane_gains[SPLASH_MAXIMUM_BATCH_WIDTH];
+};
+
+static_assert(sizeof(HyperPersonaSteerParams) == 24 + 12 * SPLASH_MAXIMUM_BATCH_WIDTH,
+              "hyper-connection persona steer parameters size mismatch");
