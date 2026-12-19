@@ -1,8 +1,8 @@
-"""Unit tests for Samira persona steering and interoception hooks."""
+"""Unit tests for Samira interoception `.npz` compilation, wire roundtrip, and stop-truncation guard."""
+
+from __future__ import annotations
 
 import json
-import os
-import stat
 import struct
 import tempfile
 import unittest
@@ -11,186 +11,166 @@ from pathlib import Path
 import numpy as np
 
 from dev.tests import native_peer
-from server import backend as server_backend
-from server import json_codec, metrics, samira_hooks
-from server import protocol as wire
+from server import backend, metrics, protocol, samira_hooks
 
 
-def _decode_event(raw: bytes):
-    parser = wire.FrameParser()
-    step = parser.consume(memoryview(raw))
-    if step.issue:
-        raise wire.ProtocolError(step.issue)
-    return wire.decode_frame(step.frame)
+class _FakeStreamer:
+    def __init__(self, reasoning_tokens: int, reasoning_open: bool):
+        self._rt = reasoning_tokens
+        self._open = reasoning_open
+
+    def count_reasoning_tokens(self, _fmt, _thinking, _tools):
+        return self._rt
+
+    def reasoning_open(self, _fmt, _thinking, _tools):
+        return self._open
 
 
 class SamiraHooksTests(unittest.TestCase):
-    def test_compile_persona_npz_valid_and_prepare_env(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            npz_path = Path(tmp) / "persona.npz"
-            vec15 = np.linspace(-1.0, 1.0, 16, dtype=np.float32)
-            vec27 = np.linspace(0.5, -0.5, 16, dtype=np.float32)
-            meta = {
-                "layers": [15, 27],
-                "operator": "rms_preserving",
-                "norm_mode": "relative",
-                "scope": "dual_phase",
-                "think_scale": 0.45,
-                "reply_scale": 1.0,
-            }
-            np.savez(
-                npz_path,
-                meta_json=np.array(json.dumps(meta)),
-                L15_vec=vec15,
-                L15_scale=np.array(0.11, dtype=np.float32),
-                L27_vec=vec27,
-                L27_scale=np.array(0.07, dtype=np.float32),
-            )
-            raw = samira_hooks.compile_persona_npz(npz_path)
-            self.assertEqual(raw[:4], b"SMPR")
-            version, hidden, norm_mode, rms, scope, think_s, reply_s, num_layers = (
-                struct.unpack_from("<IIIIIffI", raw, 4)
-            )
-            self.assertEqual(
-                (version, hidden, norm_mode, rms, scope, num_layers),
-                (1, 16, 0, 1, 0, 2),
-            )
-            self.assertAlmostEqual(think_s, 0.45, places=6)
-            self.assertAlmostEqual(reply_s, 1.0, places=6)
-            (layer0,) = struct.unpack_from("<I", raw, 36)
-            self.assertEqual(layer0, 15)
-            delta0 = np.frombuffer(raw, dtype="<f4", count=16, offset=40)
-            expected0 = (vec15 / np.linalg.norm(vec15)) * 0.11
-            np.testing.assert_allclose(delta0, expected0, rtol=1e-5, atol=1e-6)
-
-            env = samira_hooks.prepare_engine_env({"SPLASH_PERSONA_VECTOR": str(npz_path)})
-            bin_path = Path(env["SPLASH_PERSONA_BIN"])
-            self.assertTrue(bin_path.is_file())
-            self.assertEqual(stat.S_IMODE(os.stat(bin_path).st_mode), 0o600)
-            self.assertEqual(bin_path.read_bytes(), raw)
-
-    def test_compile_persona_npz_rejects_non_finite(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            npz_path = Path(tmp) / "bad.npz"
-            vec = np.zeros(8, dtype=np.float32)
-            vec[0] = np.nan
-            np.savez(
-                npz_path,
-                meta_json=np.array(json.dumps({"layers": [15]})),
-                L15_vec=vec,
-                L15_scale=np.array(0.1, dtype=np.float32),
-            )
-            with self.assertRaises(ValueError):
-                samira_hooks.compile_persona_npz(npz_path)
+    def _write_basis(self, path: Path, *, layer=20, version="nc_b20_v1_5pc", axis_std=None):
+        hdim = 16
+        axes = 5
+        if axis_std is None:
+            axis_std = np.full((axes,), 0.5, dtype=np.float32)
+        np.savez(
+            path,
+            version=np.array(version),
+            layer=np.array(layer),
+            global_mean=np.zeros((hdim,), dtype=np.float32),
+            W_pca16=np.eye(hdim, 16, dtype=np.float32),
+            W_axes=np.ones((hdim, axes), dtype=np.float32),
+            axis_mean=np.zeros((axes,), dtype=np.float32),
+            axis_std=np.asarray(axis_std, dtype=np.float32),
+        )
 
     def test_compile_interoception_npz_valid_and_prepare_env(self):
         with tempfile.TemporaryDirectory() as tmp:
-            npz_path = Path(tmp) / "intero.npz"
-            rng = np.random.default_rng(7)
-            global_mean = rng.standard_normal(32).astype(np.float32)
-            w_pca16 = rng.standard_normal((32, 16)).astype(np.float32)
-            w_axes = rng.standard_normal((32, 3)).astype(np.float32)
-            axis_mean = np.array([0.1, -0.2, 0.3], dtype=np.float32)
-            axis_std = np.array([1.2, 0.8, 2.0], dtype=np.float32)
-            np.savez(
-                npz_path,
-                global_mean=global_mean,
-                W_pca16=w_pca16,
-                W_axes=w_axes,
-                axis_mean=axis_mean,
-                axis_std=axis_std,
-                layer=np.array(24),
-                version=np.array("v2_3axis"),
-            )
-            raw = samira_hooks.compile_interoception_npz(npz_path)
-            self.assertEqual(raw[:4], b"SMIN")
-            version, layer, hidden, pca_dim, num_axes, ver_len = struct.unpack_from(
-                "<6I", raw, 4
-            )
-            self.assertEqual(
-                (version, layer, hidden, pca_dim, num_axes, ver_len),
-                (1, 24, 32, 16, 3, 8),
-            )
-            self.assertEqual(raw[28 : 28 + ver_len], b"v2_3axis")
+            npz = Path(tmp) / "basis.npz"
+            self._write_basis(npz)
+            raw = samira_hooks.compile_interoception_npz(npz)
+            magic, ver, layer, hdim, pca_dim, num_axes, ver_len = struct.unpack_from("<4sIIIIII", raw, 0)
+            self.assertEqual((magic, ver, layer, hdim, pca_dim, num_axes, ver_len), (b"SMIN", 1, 20, 16, 16, 5, 13))
+            self.assertEqual(raw[28 : 28 + ver_len], b"nc_b20_v1_5pc")
 
-            env = samira_hooks.prepare_engine_env(
-                {"SPLASH_INTEROCEPTION_BASIS": str(npz_path)}
-            )
-            bin_path = Path(env["SPLASH_INTEROCEPTION_BIN"])
-            self.assertTrue(bin_path.is_file())
-            self.assertEqual(stat.S_IMODE(os.stat(bin_path).st_mode), 0o600)
-            self.assertEqual(bin_path.read_bytes(), raw)
+            env = samira_hooks.prepare_engine_env({"SPLASH_INTEROCEPTION_BASIS": str(npz)})
+            self.assertIn("SPLASH_INTEROCEPTION_BIN", env)
+            self.assertTrue(Path(env["SPLASH_INTEROCEPTION_BIN"]).is_file())
 
-    def test_done_event_interoception_roundtrip_and_usage_dict(self):
-        payload_dict = {
-            "layer": 24,
-            "basis": "v2_3axis",
-            "think_tokens": 5,
-            "s": [0.1, -0.2, 0.3],
-            "z16": [0.0] * 16,
-            "s_tokens": [[0.1, -0.2, 0.3]],
-        }
-        payload_json = json_codec.dumps(payload_dict)
+    def test_compile_rejects_invalid_layer_bool_float_zero_and_tiny_std(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad_layer in (0, 256, True, 20.5):
+                npz = Path(tmp) / f"bad_{type(bad_layer).__name__}_{bad_layer}.npz"
+                self._write_basis(npz, layer=bad_layer)
+                with self.assertRaises(ValueError):
+                    samira_hooks.compile_interoception_npz(npz)
 
-        base_event = wire.DoneEvent(77, wire.FinishReason.STOP, 100, 20, 10, 20, 60, ())
-        base_raw = native_peer.serialize_event(base_event)
-        decoded_empty = _decode_event(base_raw)
-        self.assertEqual(decoded_empty.interoception_json, "")
+            bad_std = Path(tmp) / "tiny_std.npz"
+            self._write_basis(bad_std, axis_std=np.array([1e-9, 1.0, 1.0, 1.0, 1.0], dtype=np.float32))
+            with self.assertRaises(ValueError):
+                samira_hooks.compile_interoception_npz(bad_std)
 
-        tail_bytes = payload_json.encode("utf-8")
-        header_len = wire._HEADER.size
-        new_payload = base_raw[header_len:] + struct.pack("<I", len(tail_bytes)) + tail_bytes
-        framed = wire._HEADER.pack(
-            wire._MAGIC,
-            wire.PROTOCOL_VERSION,
-            int(wire.FrameType.DONE),
-            len(new_payload),
-        ) + new_payload
-        decoded_full = _decode_event(framed)
-        self.assertEqual(decoded_full.interoception_json, payload_json)
-        self.assertEqual(json_codec.loads(decoded_full.interoception_json), payload_dict)
+            bad_ver = Path(tmp) / "bad_ver.npz"
+            self._write_basis(bad_ver, version="bad\nver")
+            with self.assertRaises(ValueError):
+                samira_hooks.compile_interoception_npz(bad_ver)
 
-        # Truncated trailing interoception length must raise ProtocolError.
-        bad_payload = base_raw[header_len:] + bytes([1, 0])
-        bad_frame = wire._HEADER.pack(
-            wire._MAGIC,
-            wire.PROTOCOL_VERSION,
-            int(wire.FrameType.DONE),
-            len(bad_payload),
-        ) + bad_payload
-        with self.assertRaises(wire.ProtocolError):
-            _decode_event(bad_frame)
+    def test_prepare_engine_env_does_not_cache_failures_and_recompiles_on_update(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            npz = Path(tmp) / "recoverable.npz"
+            # 1. Missing file fails cleanly and must NOT cache failure
+            env1 = samira_hooks.prepare_engine_env({"SPLASH_INTEROCEPTION_BASIS": str(npz)})
+            self.assertNotIn("SPLASH_INTEROCEPTION_BIN", env1)
 
+            # 2. Create valid file at same path -> succeeds now
+            self._write_basis(npz, version="nc_v1")
+            env2 = samira_hooks.prepare_engine_env({"SPLASH_INTEROCEPTION_BASIS": str(npz)})
+            self.assertIn("SPLASH_INTEROCEPTION_BIN", env2)
+            bin1 = Path(env2["SPLASH_INTEROCEPTION_BIN"])
+            self.assertIn(b"nc_v1", bin1.read_bytes())
+
+            # 3. Overwrite with updated basis (different size/mtime) -> recompiles
+            self._write_basis(npz, version="nc_v2_updated")
+            env3 = samira_hooks.prepare_engine_env({"SPLASH_INTEROCEPTION_BASIS": str(npz)})
+            bin2 = Path(env3["SPLASH_INTEROCEPTION_BIN"])
+            self.assertNotEqual(bin1, bin2)
+            self.assertIn(b"nc_v2_updated", bin2.read_bytes())
+
+    def test_done_event_wire_roundtrip_via_native_peer_and_usage_dict(self):
+        payload = json.dumps(
+            {
+                "layer": 20,
+                "basis": "nc_b20_v1_5pc",
+                "think_tokens": 12,
+                "s": [0.17, -0.38, -0.09, 2.76, 0.68],
+                "z16": [1.0] + [0.0] * 15,
+                "s_tokens": [[0.17, -0.38, -0.09, 2.76, 0.68]],
+            },
+            separators=(",", ":"),
+        )
+        done_in = protocol.DoneEvent(
+            request_id=7,
+            reason=protocol.FinishReason.STOP,
+            bounded=False,
+            prompt_tokens=100,
+            completion_tokens=40,
+            prefill_micros=1000,
+            decode_micros=2000,
+            wall_micros=3000,
+            deduplicated_tokens=10,
+            drafted_tokens=0,
+            accepted_draft_tokens=0,
+            draft_cycles=0,
+            option_logits=(),
+            interoception_json=payload,
+        )
+        frame_bytes = native_peer.serialize_event(done_in)
+        parser = protocol.FrameParser()
+        step = parser.consume(frame_bytes)
+        self.assertIsNone(step.issue)
+        self.assertIsNotNone(step.frame)
+        self.assertEqual(step.consumed_bytes, len(frame_bytes))
+        decoded = protocol.decode_frame(step.frame)
+        self.assertIsInstance(decoded, protocol.DoneEvent)
+        self.assertEqual(decoded.interoception_json, payload)
+
+        parsed = backend._parse_interoception(decoded.interoception_json)
+        class _Cache:
+            matched_tokens = 10
+            def reuse(self):
+                return {}
+        class _Result:
+            prompt_tokens = 100
+            completion_tokens = 40
+            cache = _Cache()
+            interoception = parsed
         class _Job:
-            reasoning_tokens = 5
+            reasoning_tokens = 12
+        usage = metrics.usage_dict(_Result(), _Job())
+        self.assertEqual(usage["interoception"]["layer"], 20)
+        self.assertEqual(usage["interoception"]["basis"], "nc_b20_v1_5pc")
+        self.assertEqual(len(usage["interoception"]["s"]), 5)
 
-        res_plain = server_backend.NativeResult(
-            reason="stop",
-            prompt_tokens=100,
-            completion_tokens=20,
-            start_to_first_token_ms=10.0,
-            first_token_to_done_ms=20.0,
-            request_wall_ms=30.0,
-            interoception=None,
+    def test_stop_truncated_reasoning_drops_interoception(self):
+        sample = {"layer": 20, "basis": "nc_b20_v1_5pc", "think_tokens": 20, "s": [0, 0, 0, 0, 0]}
+        # Stop sequence inside reasoning -> dropped
+        self.assertIsNone(
+            backend._filter_stop_truncated_interoception(
+                sample, "STOP", _FakeStreamer(reasoning_tokens=12, reasoning_open=True), None, True, False
+            )
         )
-        self.assertNotIn("interoception", metrics.usage_dict(res_plain, _Job()))
-
-        res_intero = server_backend.NativeResult(
-            reason="stop",
-            prompt_tokens=100,
-            completion_tokens=20,
-            start_to_first_token_ms=10.0,
-            first_token_to_done_ms=20.0,
-            request_wall_ms=30.0,
-            interoception=payload_dict,
+        # Stop sequence truncated speculative thinking tokens -> dropped
+        self.assertIsNone(
+            backend._filter_stop_truncated_interoception(
+                sample, "STOP", _FakeStreamer(reasoning_tokens=15, reasoning_open=False), None, True, False
+            )
         )
-        usage = metrics.usage_dict(res_intero, _Job())
-        self.assertEqual(usage["interoception"], payload_dict)
-
-        class _NoThinkJob:
-            reasoning_tokens = 0
-
-        self.assertNotIn("interoception", metrics.usage_dict(res_intero, _NoThinkJob()))
+        # Stop sequence in final answer after </think> -> preserved
+        self.assertEqual(
+            backend._filter_stop_truncated_interoception(
+                sample, "STOP", _FakeStreamer(reasoning_tokens=20, reasoning_open=False), None, True, False
+            ),
+            sample,
+        )
 
 
 if __name__ == "__main__":

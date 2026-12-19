@@ -70,6 +70,7 @@ public:
   static constexpr uint32_t maxExternalProposals = 7;
   static constexpr uint32_t imagePatchPixels = 14;
   static constexpr uint32_t expertLayers = 29;
+  static constexpr uint32_t layerCount = 44;
   static constexpr uint32_t streamWidth = 3 * 3072;
   static bool isResidentRoot(const std::filesystem::path &root);
   static bool trunkIsQ8(const std::filesystem::path &directory);

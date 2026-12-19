@@ -189,22 +189,6 @@ void HyperConnection::addLoopMixer(metal::CommandGraph &graph, metal::MetalBuffe
             {rows, 1, 1}, {kThreads, 1, 1});
 }
 
-void HyperConnection::addPersonaSteer(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer delta,
-                                      metal::MetalBuffer laneRows, std::span<const float> laneGains, uint32_t rows,
-                                      uint32_t width, uint32_t lanes, uint32_t normMode, bool rmsPreserving) {
-  if (!rows || !width || !lanes || lanes > SPLASH_MAXIMUM_BATCH_WIDTH || laneGains.size() < lanes)
-    throw std::invalid_argument("invalid persona steer shape");
-  requireBytes(streams, uint64_t{rows} * width * sizeof(float), "persona steer streams");
-  requireBytes(delta, uint64_t{width} * sizeof(float), "persona steer delta");
-  requireBytes(laneRows, uint64_t{lanes} * 8, "persona steer lane rows");
-  HyperPersonaSteerParams params{rows, width, lanes, normMode, rmsPreserving ? 1u : 0u, {}};
-  for (uint32_t lane = 0; lane < lanes; ++lane)
-    params.lane_gains[lane] = laneGains[lane];
-  graph.add("hyper_connection_persona_steer",
-            {std::move(streams), std::move(delta), std::move(laneRows)},
-            params, {rows, 1, 1}, {kThreads, 1, 1});
-}
-
 void HyperConnection::addStreamCopy(metal::CommandGraph &graph, metal::MetalBuffer streams,
                                     metal::MetalBuffer destination, uint32_t rows, uint32_t width) {
   if (!rows || !width) throw std::invalid_argument("invalid stream copy shape");

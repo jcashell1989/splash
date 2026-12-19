@@ -147,6 +147,28 @@ def _parse_interoception(raw: str) -> dict | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+def _filter_stop_truncated_interoception(
+    interoception: dict | None,
+    stop_sequence: str | None,
+    streamer,
+    chat_format,
+    thinking: bool,
+    may_call_tools: bool,
+) -> dict | None:
+    if interoception is None or stop_sequence is None:
+        return interoception
+    published_reasoning = streamer.count_reasoning_tokens(
+        chat_format, thinking, may_call_tools
+    )
+    reasoning_open = streamer.reasoning_open(
+        chat_format, thinking, may_call_tools
+    )
+    reported_think = interoception.get("think_tokens")
+    if reasoning_open or not isinstance(reported_think, int) or reported_think > published_reasoning:
+        return None
+    return interoception
+
+
 @dataclass
 class NativeResult:
     reason: str
@@ -1721,7 +1743,14 @@ class NativeBackend:
                 accepted_draft_tokens=done.accepted_draft_tokens,
                 draft_cycles=done.draft_cycles,
                 bounded=done.bounded,
-                interoception=_parse_interoception(done.interoception_json),
+                interoception=_filter_stop_truncated_interoception(
+                    _parse_interoception(done.interoception_json),
+                    stop_sequence,
+                    state.streamer,
+                    job.chat_format,
+                    job.thinking,
+                    job.may_call_tools,
+                ),
             )
             if job.latency is not None:
                 latency = result.metrics["request_latency"]

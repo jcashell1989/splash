@@ -254,6 +254,8 @@ EngineEvent decodeEvent(FrameType type, Reader &in) {
     event.optionLogits.resize(in.u32());
     for (float &logit : event.optionLogits)
       logit = in.f32();
+    if (!in.done())
+      event.interoceptionJson = in.text(in.u32());
     return event;
   }
   case FrameType::Error: {

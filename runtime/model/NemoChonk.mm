@@ -1550,8 +1550,8 @@ struct NemoChonk::Impl final {
   ops::HybridText text;
   static constexpr uint32_t verifyRows = 1 + maxExternalProposals;
   std::vector<uint32_t> captureLayers;
-  std::array<uint32_t, 40> captureSlotForLayer = [] {
-    std::array<uint32_t, 40> a{};
+  std::array<uint32_t, NemoChonk::layerCount> captureSlotForLayer = [] {
+    std::array<uint32_t, NemoChonk::layerCount> a{};
     a.fill(UINT32_MAX);
     return a;
   }();

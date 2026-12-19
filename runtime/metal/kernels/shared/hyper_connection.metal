@@ -1,6 +1,5 @@
 #include "metal/abi/HyperConnection.h"
 #include "metal/abi/KernelABI.h"
-#include "metal/abi/VerifyTree.h"
 #include "metal/kernels/common/activation.h"
 #include "metal/kernels/common/gguf_sgmatrix.h"
 #include "metal/kernels/common/hyper_streams.h"
@@ -362,64 +361,7 @@ kernel void hyper_connection_stream_mean(device const float *streams [[buffer(0)
   destination[ulong(p.row + row) * p.stride + p.column + d] = bfloat(sum / float(p.streams));
 }
 
-// In-place per-lane persona steering on Qwen4 fp32 streams [rows][width].
-// One threadgroup of kRowThreads threads per row; zero writes when |gain| <= 1e-6.
-kernel void hyper_connection_persona_steer(device float *streams [[buffer(0)]],
-                                           device const float *delta [[buffer(1)]],
-                                           device const SplashLaneRows *lane_rows [[buffer(2)]],
-                                           constant HyperPersonaSteerParams &p [[buffer(3)]],
-                                           uint row [[threadgroup_position_in_grid]],
-                                           uint tid [[thread_index_in_threadgroup]],
-                                           uint lane_id [[thread_index_in_simdgroup]],
-                                           uint sg [[simdgroup_index_in_threadgroup]]) {
-  if (row >= p.rows || p.width == 0 || p.lanes == 0) return;
-  uint batch_lane = 0;
-  const uint max_lanes = min(p.lanes, uint(SPLASH_MAXIMUM_BATCH_WIDTH));
-  for (uint l = 1; l < max_lanes; ++l)
-    batch_lane = row >= lane_rows[l].first ? l : batch_lane;
-  if (row - lane_rows[batch_lane].first >= lane_rows[batch_lane].rows) return;
-  const float gain = p.lane_gains[batch_lane];
-  if (fabs(gain) <= 1e-6f) return;
-
-  device float *x = streams + ulong(row) * p.width;
-  threadgroup float scratch[kStreams * (kRowThreads / 32u)];
-
-  float local_sq = 0.0f;
-  for (uint i = tid; i < p.width; i += kRowThreads) {
-    const float v = x[i];
-    local_sq += v * v;
-  }
-  float sum_sq[kStreams] = {local_sq, 0.0f, 0.0f, 0.0f};
-  reduce_streams(sum_sq, 1, scratch, lane_id, sg);
-
-  const float orig_sum_sq = sum_sq[0];
-  const float orig_norm = sqrt(orig_sum_sq + 1e-8f);
-  const float orig_rms = sqrt(orig_sum_sq / float(p.width) + 1e-8f);
-  const float scale = (p.norm_mode == 0u) ? (gain * orig_norm) : gain;
-
-  if (p.rms_preserving == 0u) {
-    for (uint i = tid; i < p.width; i += kRowThreads) {
-      x[i] = x[i] + scale * delta[i];
-    }
-    return;
-  }
-
-  float local_new_sq = 0.0f;
-  for (uint i = tid; i < p.width; i += kRowThreads) {
-    const float y = x[i] + scale * delta[i];
-    local_new_sq += y * y;
-  }
-  float new_sum_sq[kStreams] = {local_new_sq, 0.0f, 0.0f, 0.0f};
-  reduce_streams(new_sum_sq, 1, scratch, lane_id, sg);
-
-  const float new_rms = sqrt(new_sum_sq[0] / float(p.width) + 1e-8f);
-  const float factor = orig_rms / new_rms;
-  for (uint i = tid; i < p.width; i += kRowThreads) {
-    x[i] = (x[i] + scale * delta[i]) * factor;
-  }
-}
-
-// Raw fp32 copy of rows of width stream values for Layer-24 interoception.
+// Raw fp32 copy of rows of width stream values for interoception capture.
 kernel void hyper_connection_copy_streams(device const float *streams [[buffer(0)]],
                                           device float *destination [[buffer(1)]],
                                           constant HyperStreamCopyParams &p [[buffer(2)]],

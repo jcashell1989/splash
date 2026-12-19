@@ -1377,6 +1377,33 @@ void testFuzzLikeInputsAndMutations() {
   }
 }
 
+void testDoneInteroceptionRoundTrip() {
+  DoneEvent expected;
+  expected.requestId = 42;
+  expected.reason = EngineFinishReason::Stop;
+  expected.promptTokens = 100;
+  expected.completionTokens = 25;
+  expected.prefillMicros = 1200;
+  expected.decodeMicros = 3400;
+  expected.wallMicros = 4600;
+  expected.deduplicatedTokens = 10;
+  expected.interoceptionJson =
+      R"({"layer":20,"basis":"nc_b20_v1_5pc","think_tokens":12,"s":[0.1,-0.2,0.3,1.8,-0.1],"z16":[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"s_tokens":[[0.1,-0.2,0.3,1.8,-0.1]]})";
+  const auto frame = serializeEvent(expected, kLimits);
+  CHECK("done_interoception", frame.value.has_value());
+  if (!frame.value.has_value()) return;
+  const auto events = peer::decodeEvents(*frame.value);
+  CHECK("done_interoception", events.size() == 1);
+  if (events.size() == 1) {
+    const auto *done = std::get_if<DoneEvent>(&events[0]);
+    CHECK("done_interoception", done != nullptr);
+    if (done) {
+      CHECK("done_interoception", done->requestId == 42);
+      CHECK("done_interoception", done->interoceptionJson == expected.interoceptionJson);
+    }
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1404,6 +1431,7 @@ int main(int argc, char **argv) {
     testUnnamedRequestFailuresAreFatal();
     testInvalidLimitsAndOuterTruncation();
     testFuzzLikeInputsAndMutations();
+    testDoneInteroceptionRoundTrip();
   } catch (const std::exception &error) {
     ++failures;
     std::cerr << "UNCAUGHT EXCEPTION: " << error.what() << '\n';

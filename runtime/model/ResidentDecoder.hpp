@@ -35,6 +35,8 @@ public:
   [[nodiscard]] StateAdmission begin(const ModelRequest &request) override;
   void suspend(uint64_t id) override;
   [[nodiscard]] StateAdmission resume(const ModelRequest &request) override;
+  void commitInteroception(uint64_t requestId, uint32_t publishedTokens) override;
+  void discardInteroception(uint64_t requestId) override;
   [[nodiscard]] std::string takeInteroceptionJson(uint64_t requestId) override;
   void end(uint64_t id) override;
   std::unique_ptr<StateRestore> beginRestore(uint64_t id, uint32_t boundary,
@@ -79,7 +81,7 @@ private:
   std::vector<std::optional<uint64_t>> laneOwner_;
   std::unordered_map<uint64_t, std::unique_ptr<Sequence>> sequences_;
   std::unique_ptr<InteroceptionHook> interoceptionHook_;
-  void observeDecodeRow(Sequence &s, uint32_t lane, uint32_t rowOffset, uint32_t tokenId);
+  void stageDecodeRow(Sequence &s, uint32_t lane, uint32_t rowOffset, uint32_t tokenId);
 };
 
 } // namespace splash::model

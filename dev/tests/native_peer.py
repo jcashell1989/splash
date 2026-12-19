@@ -131,7 +131,7 @@ def _event_payload(event: wire.EngineEvent) -> tuple[wire.FrameType, bytes]:
                 *event.spans,
             )
         case wire.DoneEvent():
-            return wire.FrameType.DONE, struct.pack(
+            body = struct.pack(
                 f"<QBBIIQQQIIIII{len(event.option_logits)}f",
                 event.request_id,
                 event.reason,
@@ -148,6 +148,10 @@ def _event_payload(event: wire.EngineEvent) -> tuple[wire.FrameType, bytes]:
                 len(event.option_logits),
                 *event.option_logits,
             )
+            if event.interoception_json:
+                intero = event.interoception_json.encode("utf-8")
+                body += struct.pack(f"<I{len(intero)}s", len(intero), intero)
+            return wire.FrameType.DONE, body
         case wire.ErrorEvent():
             return wire.FrameType.ERROR, struct.pack(
                 f"<BBIQBIII{len(event.code)}s{len(event.message)}s",
