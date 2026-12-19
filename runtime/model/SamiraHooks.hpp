@@ -30,9 +30,11 @@ struct PersonaPhaseState {
     if (tokenId == thinkStartId) {
       inThink = true;
       inToolCall = false;
-    } else if (stopsThinking) {
+      return;
+    }
+    if (stopsThinking) inThink = false;
+    if (tokenId == toolCallStartId) {
       inThink = false;
-    } else if (tokenId == toolCallStartId) {
       inToolCall = true;
     }
   }

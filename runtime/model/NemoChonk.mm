@@ -2289,8 +2289,9 @@ bool NemoChonk::setCaptureLayers(std::vector<uint32_t> canonicalLayers, uint32_t
   impl_->captureWritten.clear();
   impl_->captureSlotForLoadedLayer.assign(impl_->weights.layers.size(), UINT32_MAX);
   impl_->capturePrefill = prefillRowCap > 0;
+  const uint32_t decodeCap = impl_->numLanes * Impl::verifyRows;
   impl_->captureCapacityRows =
-      prefillRowCap > 0 ? std::min(prefillRowCap, impl_->capacity) : (impl_->numLanes * Impl::verifyRows);
+      prefillRowCap > 0 ? std::min(std::max(prefillRowCap, decodeCap), impl_->capacity) : decodeCap;
   impl_->captureValid = false;
   for (uint32_t canonical : canonicalLayers) {
     size_t matchedIdx = impl_->weights.layers.size();
@@ -2334,14 +2335,12 @@ bool NemoChonk::setPersonaHook(const PersonaSteeringHook *hook) {
   for (auto &L : impl_->lanes) L.personaGain = 0.0f;
   if (!hook) return true;
   if (hook->hiddenDim() != streamWidth) return false;
-  impl_->personaNormMode = hook->normMode();
-  impl_->personaRmsPreserving = hook->rmsPreserving();
+
+  std::vector<uint32_t> slots(impl_->weights.layers.size(), UINT32_MAX);
+  std::vector<MetalBuffer> buffers;
+  buffers.reserve(hook->layerDeltas().size());
   for (const auto &[canonical, delta] : hook->layerDeltas()) {
-    if (delta.size() != streamWidth) {
-      impl_->personaDeltaBuffers.clear();
-      impl_->personaSlotForLoadedLayer.assign(impl_->weights.layers.size(), UINT32_MAX);
-      return false;
-    }
+    if (delta.size() != streamWidth) return false;
     size_t matchedIdx = impl_->weights.layers.size();
     for (size_t i = 0; i < impl_->weights.layers.size(); ++i) {
       if (impl_->weights.layers[i].canonicalLayer == canonical) {
@@ -2349,20 +2348,19 @@ bool NemoChonk::setPersonaHook(const PersonaSteeringHook *hook) {
         break;
       }
     }
-    if (matchedIdx == impl_->weights.layers.size() ||
-        impl_->personaSlotForLoadedLayer[matchedIdx] != UINT32_MAX) {
-      impl_->personaDeltaBuffers.clear();
-      impl_->personaSlotForLoadedLayer.assign(impl_->weights.layers.size(), UINT32_MAX);
-      return false;
-    }
-    const uint32_t slot = static_cast<uint32_t>(impl_->personaDeltaBuffers.size());
-    impl_->personaSlotForLoadedLayer[matchedIdx] = slot;
+    if (matchedIdx == impl_->weights.layers.size() || slots[matchedIdx] != UINT32_MAX) return false;
+    const uint32_t slot = static_cast<uint32_t>(buffers.size());
     MetalBuffer buf = impl_->backend.allocateBuffer(uint64_t{streamWidth} * sizeof(float),
                                                     metal::BufferStorage::Shared,
                                                     "nemochonk_persona_L" + std::to_string(canonical));
     std::memcpy(buf.contents(), delta.data(), delta.size() * sizeof(float));
-    impl_->personaDeltaBuffers.push_back(std::move(buf));
+    buffers.push_back(std::move(buf));
+    slots[matchedIdx] = slot;
   }
+  impl_->personaNormMode = hook->normMode();
+  impl_->personaRmsPreserving = hook->rmsPreserving();
+  impl_->personaSlotForLoadedLayer = std::move(slots);
+  impl_->personaDeltaBuffers = std::move(buffers);
   return true;
 }
 

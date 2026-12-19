@@ -37,12 +37,128 @@ std::string_view trimWhitespace(std::string_view s) noexcept {
 
 std::optional<float> parseNumberToken(std::string_view s) noexcept {
   s = trimWhitespace(s);
-  if (s.empty()) return std::nullopt;
-  std::string copy(s);
-  char *end = nullptr;
-  const float val = std::strtof(copy.c_str(), &end);
-  if (!end || end != copy.c_str() + copy.size() || !std::isfinite(val)) return std::nullopt;
+  if (s.empty() || s.size() > 64) return std::nullopt;
+  // Strict JSON number grammar: -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
+  size_t i = 0;
+  if (s[i] == '-') {
+    ++i;
+    if (i == s.size()) return std::nullopt;
+  }
+  if (s[i] == '0') {
+    ++i;
+  } else if (s[i] >= '1' && s[i] <= '9') {
+    while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
+  } else {
+    return std::nullopt;
+  }
+  if (i < s.size() && s[i] == '.') {
+    ++i;
+    if (i == s.size() || s[i] < '0' || s[i] > '9') return std::nullopt;
+    while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
+  }
+  if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) {
+    ++i;
+    if (i < s.size() && (s[i] == '+' || s[i] == '-')) ++i;
+    if (i == s.size() || s[i] < '0' || s[i] > '9') return std::nullopt;
+    while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
+  }
+  if (i != s.size()) return std::nullopt;
+  float val = 0.0f;
+  const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), val, std::chars_format::general);
+  if (ec != std::errc{} || ptr != s.data() + s.size() || !std::isfinite(val)) return std::nullopt;
   return val;
+}
+
+bool skipJsonWs(std::string_view text, size_t &pos) noexcept {
+  while (pos < text.size() &&
+         (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\r' || text[pos] == '\n')) {
+    ++pos;
+  }
+  return pos < text.size();
+}
+
+// Consumes a JSON string starting at text[pos] == '"', advancing pos past the closing '"'.
+bool consumeJsonString(std::string_view text, size_t &pos, std::string_view &rawContent) noexcept {
+  if (pos >= text.size() || text[pos] != '"') return false;
+  const size_t start = ++pos;
+  while (pos < text.size()) {
+    const char c = text[pos++];
+    if (c == '\\') {
+      if (pos >= text.size()) return false;
+      ++pos;
+      continue;
+    }
+    if (c == '"') {
+      rawContent = text.substr(start, pos - 1 - start);
+      return true;
+    }
+    if (static_cast<unsigned char>(c) < 0x20u) return false;
+  }
+  return false;
+}
+
+// Consumes any syntactically valid JSON value (up to maxDepth) and sets span to its slice.
+bool consumeJsonValue(std::string_view text, size_t &pos, std::string_view &valSpan, int depth = 0) noexcept {
+  if (depth > 16 || !skipJsonWs(text, pos)) return false;
+  const size_t start = pos;
+  const char c = text[pos];
+  if (c == '"') {
+    std::string_view unused;
+    if (!consumeJsonString(text, pos, unused)) return false;
+    valSpan = text.substr(start, pos - start);
+    return true;
+  }
+  if (c == '{' || c == '[') {
+    const char close = (c == '{') ? '}' : ']';
+    ++pos;
+    if (!skipJsonWs(text, pos)) return false;
+    if (text[pos] == close) {
+      ++pos;
+      valSpan = text.substr(start, pos - start);
+      return true;
+    }
+    while (true) {
+      if (c == '{') {
+        std::string_view k;
+        if (!consumeJsonString(text, pos, k)) return false;
+        if (!skipJsonWs(text, pos) || text[pos] != ':') return false;
+        ++pos;
+      }
+      std::string_view elem;
+      if (!consumeJsonValue(text, pos, elem, depth + 1)) return false;
+      if (!skipJsonWs(text, pos)) return false;
+      if (text[pos] == close) {
+        ++pos;
+        valSpan = text.substr(start, pos - start);
+        return true;
+      }
+      if (text[pos] != ',') return false;
+      ++pos;
+      if (!skipJsonWs(text, pos)) return false;
+    }
+  }
+  if (text.substr(pos).starts_with("true")) {
+    pos += 4;
+    valSpan = text.substr(start, 4);
+    return true;
+  }
+  if (text.substr(pos).starts_with("false")) {
+    pos += 5;
+    valSpan = text.substr(start, 5);
+    return true;
+  }
+  if (text.substr(pos).starts_with("null")) {
+    pos += 4;
+    valSpan = text.substr(start, 4);
+    return true;
+  }
+  // Must be a JSON number.
+  while (pos < text.size() && text[pos] != ',' && text[pos] != '}' && text[pos] != ']' && text[pos] != ' ' &&
+         text[pos] != '\t' && text[pos] != '\r' && text[pos] != '\n') {
+    ++pos;
+  }
+  valSpan = text.substr(start, pos - start);
+  return parseNumberToken(valSpan).has_value();
 }
 
 template <typename T> bool readExact(std::ifstream &in, T &value) {
@@ -124,45 +240,47 @@ std::optional<float> PersonaSteeringHook::parseScaleText(std::string_view text, 
     if (auto num = parseNumberToken(text)) return clampScale(*num);
     return std::nullopt;
   }
-  auto findKeyValue = [&](std::string_view key) -> std::optional<std::string_view> {
-    size_t pos = 0;
-    while ((pos = text.find(key, pos)) != std::string_view::npos) {
-      size_t after = pos + key.size();
-      while (after < text.size() &&
-             (text[after] == ' ' || text[after] == '\t' || text[after] == '\r' || text[after] == '\n')) {
-        ++after;
+  size_t pos = 1;
+  if (!skipJsonWs(text, pos)) return std::nullopt;
+  std::optional<std::string_view> enabledVal;
+  std::optional<std::string_view> scaleVal;
+  if (text[pos] == '}') {
+    ++pos;
+  } else {
+    while (true) {
+      std::string_view key;
+      if (!consumeJsonString(text, pos, key)) return std::nullopt;
+      if (!skipJsonWs(text, pos) || text[pos] != ':') return std::nullopt;
+      ++pos;
+      std::string_view val;
+      if (!consumeJsonValue(text, pos, val, 1)) return std::nullopt;
+      if (key == "enabled") enabledVal = val;
+      else if (key == "scale") scaleVal = val;
+      if (!skipJsonWs(text, pos)) return std::nullopt;
+      if (text[pos] == '}') {
+        ++pos;
+        break;
       }
-      if (after < text.size() && text[after] == ':') {
-        ++after;
-        while (after < text.size() &&
-               (text[after] == ' ' || text[after] == '\t' || text[after] == '\r' || text[after] == '\n')) {
-          ++after;
-        }
-        size_t end = after;
-        while (end < text.size() && text[end] != ',' && text[end] != '}') ++end;
-        return trimWhitespace(text.substr(after, end - after));
-      }
-      pos += key.size();
+      if (text[pos] != ',') return std::nullopt;
+      ++pos;
+      if (!skipJsonWs(text, pos)) return std::nullopt;
     }
-    return std::nullopt;
-  };
-  if (auto enabled = findKeyValue("\"enabled\"")) {
-    if (*enabled == "false") return 0.0f;
-    if (*enabled != "true") return std::nullopt;
   }
-  if (auto scale = findKeyValue("\"scale\"")) {
-    if (*scale == "null") {
-      if (auto enabled = findKeyValue("\"enabled\""); enabled && *enabled == "true") {
-        return clampScale(defaultScale);
-      }
+  if (skipJsonWs(text, pos)) return std::nullopt; // trailing junk after top-level '}'
+
+  if (enabledVal) {
+    if (*enabledVal == "false") return 0.0f;
+    if (*enabledVal != "true") return std::nullopt;
+  }
+  if (scaleVal) {
+    if (*scaleVal == "null") {
+      if (enabledVal && *enabledVal == "true") return clampScale(defaultScale);
       return std::nullopt;
     }
-    if (auto num = parseNumberToken(*scale)) return clampScale(*num);
+    if (auto num = parseNumberToken(*scaleVal)) return clampScale(*num);
     return std::nullopt;
   }
-  if (auto enabled = findKeyValue("\"enabled\""); enabled && *enabled == "true") {
-    return clampScale(defaultScale);
-  }
+  if (enabledVal && *enabledVal == "true") return clampScale(defaultScale);
   return std::nullopt;
 }
 
@@ -254,16 +372,19 @@ float PersonaSteeringHook::liveScale(bool force) {
   if (hasFileSig_ && mSec == fileMtimeSec_ && mNsec == fileMtimeNsec_ && sz == fileSize_ && ino == fileIno_) {
     return liveScale_;
   }
+  if (sz < 0 || sz > 4096) return liveScale_;
+  std::ifstream in(*scaleFile_);
+  if (!in) return liveScale_;
+  char buf[4096];
+  in.read(buf, sizeof(buf));
+  const std::streamsize got = in.gcount();
+  if (got <= 0 || in.bad()) return liveScale_;
   hasFileSig_ = true;
   fileMtimeSec_ = mSec;
   fileMtimeNsec_ = mNsec;
   fileSize_ = sz;
   fileIno_ = ino;
-
-  std::ifstream in(*scaleFile_);
-  if (!in) return liveScale_;
-  std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-  if (auto parsed = parseScaleText(text, defaultScale_)) {
+  if (auto parsed = parseScaleText(std::string_view(buf, static_cast<size_t>(got)), defaultScale_)) {
     liveScale_ = *parsed;
   }
   return liveScale_;

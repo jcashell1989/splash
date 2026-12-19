@@ -149,17 +149,21 @@ def compile_persona_npz(npz_path: Path) -> bytes:
             elif int(vec.shape[0]) != hidden_dim:
                 raise ValueError(f"mismatched hidden_dim on layer {raw_l}: {vec.shape[0]} vs {hidden_dim}")
 
-            v_norm = float(np.linalg.norm(vec))
-            if v_norm < 1e-8:
-                raise ValueError(f"near-zero vector on layer {raw_l}")
-            unit = vec / np.float32(v_norm)
+            vec64 = vec.astype(np.float64)
+            v_norm = float(np.linalg.norm(vec64))
+            if not math.isfinite(v_norm) or v_norm < 1e-8:
+                raise ValueError(f"near-zero or non-finite vector norm on layer {raw_l}")
+            unit64 = vec64 / v_norm
             eff_layer = scale * max_phase
             if eff_layer > layer_cap + 1e-6:
                 raise ValueError(
                     f"layer {raw_l} effective scale {eff_layer:.4f} exceeds cap {layer_cap}"
                 )
             total_sq += eff_layer * eff_layer
-            deltas.append((raw_l, np.ascontiguousarray(unit * np.float32(scale), dtype="<f4")))
+            delta = np.ascontiguousarray(unit64 * scale, dtype="<f4")
+            if not np.all(np.isfinite(delta)):
+                raise ValueError(f"non-finite delta after scaling on layer {raw_l}")
+            deltas.append((raw_l, delta))
 
         total_norm = math.sqrt(total_sq)
         if total_norm > total_cap + 1e-6:

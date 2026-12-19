@@ -375,6 +375,20 @@ class SamiraHooksTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 samira_hooks.compile_persona_npz(bad)
 
+            # Large finite float32 vector (~1e20) must normalize cleanly in float64 rather than zeroing out
+            large = Path(tmp) / "large_norm.npz"
+            meta_ok = {"operator": "rms_preserving", "norm_mode": "relative", "scope": "dual_phase", "layers": [14]}
+            np.savez(
+                large,
+                meta_json=np.array(json.dumps(meta_ok)),
+                L14_vec=np.full((12,), 1e20, dtype=np.float32),
+                L14_scale=np.array(0.10, dtype=np.float32),
+            )
+            raw = samira_hooks.compile_persona_npz(large)
+            hdr_sz = struct.calcsize("<4sIIIIIffI")
+            delta = np.frombuffer(raw[hdr_sz + 4 :], dtype="<f4")
+            self.assertAlmostEqual(float(np.linalg.norm(delta)), 0.10, places=5)
+
 
 if __name__ == "__main__":
     unittest.main()

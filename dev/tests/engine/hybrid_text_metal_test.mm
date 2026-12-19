@@ -1725,7 +1725,7 @@ void hyperPersonaSteer(MetalBackend &backend) {
   constexpr uint32_t kStreamCount = 3;
   constexpr uint32_t kHidden = 3072;
   constexpr uint32_t kWidth = kStreamCount * kHidden;
-  constexpr uint32_t kRows = 3; // lane 0: rows 0..1 (gain=0.65), lane 1: row 2 (gain=0.0)
+  constexpr uint32_t kRows = 4; // lane 0: rows 0..1 (0.65), lane 1: row 2 (0.30), lane 2: row 3 (0.0)
 
   std::mt19937 rng(20261219);
   std::normal_distribution<float> dist(0.0f, 1.0f);
@@ -1748,9 +1748,9 @@ void hyperPersonaSteer(MetalBackend &backend) {
   const float dScale = static_cast<float>(0.12 / std::sqrt(dNormSq));
   for (float &v : delta) v *= dScale;
 
-  const uint32_t laneFirst[2] = {0, 2};
-  const uint32_t laneRows[2] = {2, 1};
-  const float laneGains[2] = {0.65f, 0.0f};
+  const uint32_t laneFirst[3] = {0, 2, 3};
+  const uint32_t laneRows[3] = {2, 1, 1};
+  const float laneGains[3] = {0.65f, 0.30f, 0.0f};
 
   // Case A: relative (normMode=0) + per-stream RMS preserving
   {
@@ -1765,19 +1765,20 @@ void hyperPersonaSteer(MetalBackend &backend) {
     static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
 
     const auto *got = static_cast<const float *>(streamsBuf.contents());
-    // Lane 1 (row 2) has gain=0 and must be bit-for-bit identical
+    // Lane 2 (row 3) has gain=0 and must be bit-for-bit identical
     for (uint32_t i = 0; i < kWidth; ++i) {
-      require(got[2 * kWidth + i] == orig[2 * kWidth + i], "zero-gain lane modified by persona steer");
+      require(got[3 * kWidth + i] == orig[3 * kWidth + i], "zero-gain lane modified by persona steer");
     }
-    // Lane 0 (rows 0, 1) must match CPU fp64 per-stream RMS-preserving reference and preserve each stream RMS
-    for (uint32_t r = 0; r < 2; ++r) {
+    // Lane 0 (rows 0, 1 -> gain 0.65) and Lane 1 (row 2 -> gain 0.30) must match CPU fp64 reference
+    const float rowGain[3] = {laneGains[0], laneGains[0], laneGains[1]};
+    for (uint32_t r = 0; r < 3; ++r) {
       for (uint32_t s = 0; s < kStreamCount; ++s) {
         const uint32_t off = r * kWidth + s * kHidden;
         double sumSq = 0.0;
         for (uint32_t d = 0; d < kHidden; ++d) sumSq += double(orig[off + d]) * double(orig[off + d]);
         const double origNorm = std::sqrt(sumSq + 1e-8);
         const double origRms = std::sqrt(sumSq / double(kHidden) + 1e-8);
-        const double sc = double(laneGains[0]) * origNorm;
+        const double sc = double(rowGain[r]) * origNorm;
         double newSumSq = 0.0;
         for (uint32_t d = 0; d < kHidden; ++d) {
           const double y = double(orig[off + d]) + sc * double(delta[s * kHidden + d]);
@@ -1813,11 +1814,15 @@ void hyperPersonaSteer(MetalBackend &backend) {
     static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
 
     const auto *got = static_cast<const float *>(streamsBuf.contents());
-    for (uint32_t r = 0; r < 2; ++r) {
+    const float rowGain[3] = {laneGains[0], laneGains[0], laneGains[1]};
+    for (uint32_t r = 0; r < 3; ++r) {
       for (uint32_t i = 0; i < kWidth; ++i) {
-        const float want = orig[r * kWidth + i] + laneGains[0] * delta[i];
+        const float want = orig[r * kWidth + i] + rowGain[r] * delta[i];
         require(std::fabs(got[r * kWidth + i] - want) < 1e-3f, "absolute additive persona steer mismatch");
       }
+    }
+    for (uint32_t i = 0; i < kWidth; ++i) {
+      require(got[3 * kWidth + i] == orig[3 * kWidth + i], "zero-gain lane modified in absolute mode");
     }
   }
 }

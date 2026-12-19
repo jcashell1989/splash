@@ -881,7 +881,9 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
         std::vector<uint32_t> valid;
         valid.reserve(rawProps.size());
         for (uint32_t t : rawProps) {
-          if (t == kEnd || s.stopsThinking(t) || (personaHook_ && t == kCall) || !s.tokenAllowed(t)) break;
+          if (t == kEnd || s.stopsThinking(t) ||
+              (personaHook_ && (t == kThink || t == kEndThink || t == kCall)) || !s.tokenAllowed(t))
+            break;
           valid.push_back(t);
         }
         if (valid.size() >= 2) {
@@ -961,10 +963,11 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
               r.finished = true;
               break;
             }
-            // Stop speculation at </think> (or [TOOL_CALLS] when steering) so the next
-            // step runs with updated allowMask and zeroed tool-call steering gain.
+            // Stop speculation at </think> (or any persona phase token when steering) so the next
+            // step runs with updated allowMask and updated per-lane steering gain.
             const uint32_t propToken = e.isLookup ? e.lookupTokens[j] : model_.proposal(j, e.lane);
-            if (s.stopsThinking(next) || (personaHook_ && next == kCall) || next != propToken) {
+            if (s.stopsThinking(next) || (personaHook_ && (next == kThink || next == kEndThink || next == kCall)) ||
+                next != propToken) {
               s.pendingToken = next;
               break;
             }
@@ -999,7 +1002,8 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
               copyBonusLogits = false;
               break;
             }
-            if (s.stopsThinking(*ver.token) || (personaHook_ && *ver.token == kCall)) {
+            if (s.stopsThinking(*ver.token) ||
+                (personaHook_ && (*ver.token == kThink || *ver.token == kEndThink || *ver.token == kCall))) {
               s.pendingToken = *ver.token;
               copyBonusLogits = false;
               break;
@@ -1025,7 +1029,13 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
               r.finished = true;
               break;
             }
-            if (*next != model_.proposal(j, e.lane)) break;
+            if (s.stopsThinking(*next) ||
+                (personaHook_ && (*next == kThink || *next == kEndThink || *next == kCall)) ||
+                *next != model_.proposal(j, e.lane)) {
+              s.pendingToken = *next;
+              copyBonusLogits = false;
+              break;
+            }
             s.accept(*next, r);
             ++r.acceptedDraftTokens;
           }

@@ -391,10 +391,21 @@ kernel void hyper_connection_persona_steer(device float *streams [[buffer(0)]],
       break;
     }
   }
-  if (!matched || fabs(gain) <= 1e-6f) return;
+  if (!matched || !isfinite(gain) || fabs(gain) <= 1e-6f) return;
 
   const uint width = p.streams * p.hidden;
   device float *x = streams + ulong(row) * width;
+
+  if (p.norm_mode != 0u && p.rms_preserving == 0u) {
+    for (uint s = 0; s < p.streams; ++s) {
+      const uint base = s * p.hidden;
+      for (uint d = tid; d < p.hidden; d += kRowThreads) {
+        x[base + d] = x[base + d] + gain * delta[base + d];
+      }
+    }
+    return;
+  }
+
   threadgroup float scratch[kStreams * kSimdgroups];
 
   float sum_sq[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -428,6 +439,7 @@ kernel void hyper_connection_persona_steer(device float *streams [[buffer(0)]],
     return;
   }
 
+  threadgroup_barrier(mem_flags::mem_threadgroup);
   float new_sum_sq[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
   for (uint s = 0; s < p.streams; ++s) {
     const uint base = s * p.hidden;

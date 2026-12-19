@@ -156,6 +156,18 @@ void runTests() {
         "enabled=true with null scale uses default");
   check(!PersonaSteeringHook::parseScaleText("{\"scale\": null}", 0.65f).has_value(),
         "null scale without enabled=true rejected");
+  check(!PersonaSteeringHook::parseScaleText("{\"scale\": 0.", 0.65f).has_value(),
+        "truncated json number rejected");
+  check(!PersonaSteeringHook::parseScaleText("{\"scale\": 0.8, \"enabled\": fal", 0.65f).has_value(),
+        "truncated json boolean rejected");
+  check(!PersonaSteeringHook::parseScaleText("0x1p0", 0.65f).has_value(), "hex float rejected");
+  check(!PersonaSteeringHook::parseScaleText("0.", 0.65f).has_value(), "trailing dot number rejected");
+  check(PersonaSteeringHook::parseScaleText("{\"note\": \"\\\"enabled\\\": false\", \"scale\": 0.8}", 0.65f) ==
+            0.8f,
+        "key inside string value ignored");
+  check(PersonaSteeringHook::parseScaleText("{\"prev\": {\"scale\": 0.0, \"enabled\": false}, \"scale\": 0.7}",
+                                            0.65f) == 0.7f,
+        "nested object keys ignored");
 
   const auto scalePath = tmpDir / "persona_scale.json";
   {
@@ -182,6 +194,10 @@ void runTests() {
     check(pHook->gainFor(phase, 0.8f) == 0.0f, "tool call zeroes steering gain");
     phase.observeToken(34, 34, 9, false); // new [THINK]
     check(phase.inThink && !phase.inToolCall, "new think clears tool call");
+    // [TOOL_CALLS] with stopsThinking=true must still set inToolCall=true and zero gain
+    phase.observeToken(9, 34, 9, true);
+    check(!phase.inThink && phase.inToolCall && pHook->gainFor(phase, 0.8f) == 0.0f,
+          "tool call with stopsThinking=true must zero gain");
 
     // Hot-reload scale file change
     {
