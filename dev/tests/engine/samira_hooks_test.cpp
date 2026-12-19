@@ -120,6 +120,87 @@ void runTests() {
   writeSmin(badTrail, 20, kDim, kAxes, "nc_b20_v1_5pc", gmean, wpca, waxes, amean, astd, "EXTRA");
   check(InteroceptionHook::loadFromBinary(badTrail, kDim) == nullptr, "trailing bytes must be rejected");
 
+  // 6. PersonaSteeringHook SMPR load, scale parsing, hot reload, phase transitions, and validation
+  auto writeSmpr = [](const std::filesystem::path &path, uint32_t hdim, uint32_t normMode, uint32_t rmsPreserving,
+                      uint32_t scope, float thinkScale, float replyScale,
+                      const std::vector<std::pair<uint32_t, std::vector<float>>> &layers,
+                      const std::string &trailing = {}) {
+    std::ofstream out(path, std::ios::binary);
+    const char magic[4] = {'S', 'M', 'P', 'R'};
+    const uint32_t ver = 1;
+    const uint32_t nLayers = static_cast<uint32_t>(layers.size());
+    out.write(magic, 4);
+    out.write(reinterpret_cast<const char *>(&ver), 4);
+    out.write(reinterpret_cast<const char *>(&hdim), 4);
+    out.write(reinterpret_cast<const char *>(&normMode), 4);
+    out.write(reinterpret_cast<const char *>(&rmsPreserving), 4);
+    out.write(reinterpret_cast<const char *>(&scope), 4);
+    out.write(reinterpret_cast<const char *>(&thinkScale), 4);
+    out.write(reinterpret_cast<const char *>(&replyScale), 4);
+    out.write(reinterpret_cast<const char *>(&nLayers), 4);
+    for (const auto &[layerIdx, vec] : layers) {
+      out.write(reinterpret_cast<const char *>(&layerIdx), 4);
+      out.write(reinterpret_cast<const char *>(vec.data()), static_cast<std::streamsize>(vec.size() * sizeof(float)));
+    }
+    if (!trailing.empty()) out.write(trailing.data(), static_cast<std::streamsize>(trailing.size()));
+  };
+
+  // Scale text parsing
+  check(PersonaSteeringHook::parseScaleText("0.75", 0.65f) == 0.75f, "parse plain float");
+  check(PersonaSteeringHook::parseScaleText("2.5", 0.65f) == 1.5f, "clamp upper bound");
+  check(PersonaSteeringHook::parseScaleText("-0.4", 0.65f) == 0.0f, "clamp lower bound");
+  check(PersonaSteeringHook::parseScaleText("{\"scale\": 0.8}", 0.65f) == 0.8f, "parse json scale");
+  check(PersonaSteeringHook::parseScaleText("{\"enabled\": false, \"scale\": 0.8}", 0.65f) == 0.0f,
+        "enabled=false overrides scale");
+  check(PersonaSteeringHook::parseScaleText("{\"enabled\": true, \"scale\": null}", 0.65f) == 0.65f,
+        "enabled=true with null scale uses default");
+  check(!PersonaSteeringHook::parseScaleText("{\"scale\": null}", 0.65f).has_value(),
+        "null scale without enabled=true rejected");
+
+  const auto scalePath = tmpDir / "persona_scale.json";
+  {
+    std::ofstream sf(scalePath);
+    sf << "{\"scale\": 0.8}";
+  }
+  const auto smprPath = tmpDir / "valid_persona.bin";
+  writeSmpr(smprPath, kDim, 0, 1, 0, 0.45f, 1.0f,
+            {{14, std::vector<float>(kDim, 0.1f)}, {24, std::vector<float>(kDim, -0.05f)}});
+  auto pHook = PersonaSteeringHook::loadFromBinary(smprPath, kDim, 0.65f, scalePath);
+  check(pHook != nullptr, "valid SMPR must load");
+  if (pHook) {
+    check(pHook->steersLayer(14) && pHook->steersLayer(24) && !pHook->steersLayer(20), "steered layer set");
+    check(std::fabs(pHook->liveScale(true) - 0.8f) < 1e-6f, "initial scale file read");
+
+    PersonaPhaseState phase;
+    phase.reset(true);
+    check(std::fabs(pHook->gainFor(phase, 0.8f) - 0.36f) < 1e-6f, "dual_phase think gain");
+    phase.observeToken(35, 34, 9, true); // [/THINK]
+    check(!phase.inThink && !phase.inToolCall, "think close transitions to reply");
+    check(std::fabs(pHook->gainFor(phase, 0.8f) - 0.8f) < 1e-6f, "dual_phase reply gain");
+    phase.observeToken(9, 34, 9, false); // [TOOL_CALLS]
+    check(phase.inToolCall, "tool call token sets inToolCall");
+    check(pHook->gainFor(phase, 0.8f) == 0.0f, "tool call zeroes steering gain");
+    phase.observeToken(34, 34, 9, false); // new [THINK]
+    check(phase.inThink && !phase.inToolCall, "new think clears tool call");
+
+    // Hot-reload scale file change
+    {
+      std::ofstream sf(scalePath);
+      sf << "{\"enabled\": false}";
+    }
+    check(pHook->liveScale(true) == 0.0f, "hot-reload disable works");
+  }
+
+  // Reject trailing bytes and duplicate layers on SMPR
+  const auto smprTrail = tmpDir / "persona_trail.bin";
+  writeSmpr(smprTrail, kDim, 0, 1, 0, 0.45f, 1.0f, {{14, std::vector<float>(kDim, 0.1f)}}, "X");
+  check(PersonaSteeringHook::loadFromBinary(smprTrail, kDim) == nullptr, "SMPR trailing bytes rejected");
+
+  const auto smprDup = tmpDir / "persona_dup.bin";
+  writeSmpr(smprDup, kDim, 0, 1, 0, 0.45f, 1.0f,
+            {{14, std::vector<float>(kDim, 0.1f)}, {14, std::vector<float>(kDim, 0.2f)}});
+  check(PersonaSteeringHook::loadFromBinary(smprDup, kDim) == nullptr, "SMPR duplicate layer rejected");
+
   std::filesystem::remove_all(tmpDir);
 }
 

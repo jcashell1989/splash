@@ -14,6 +14,7 @@
 #include "ops/RowCopy.hpp"
 
 #include <cstdint>
+#include <span>
 #include <string>
 
 namespace splash::ops {
@@ -112,6 +113,11 @@ struct HyperConnection final {
   // Raw fp32 copy of residual streams into a shared capture buffer (decode/verify).
   static void addStreamCopy(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer destination,
                             uint32_t rows, uint32_t width);
+  // In-place per-lane, per-stream residual steering on fp32 streams (decode/verify).
+  static void addPersonaSteer(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer delta,
+                              std::span<const uint32_t> laneFirst, std::span<const uint32_t> laneRows,
+                              std::span<const float> laneGains, uint32_t rows, uint32_t streamCount, uint32_t hidden,
+                              uint32_t normMode, bool rmsPreserving);
 };
 
 } // namespace splash::ops

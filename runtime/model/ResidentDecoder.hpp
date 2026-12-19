@@ -81,6 +81,7 @@ private:
   std::vector<std::optional<uint64_t>> laneOwner_;
   std::unordered_map<uint64_t, std::unique_ptr<Sequence>> sequences_;
   std::unique_ptr<InteroceptionHook> interoceptionHook_;
+  std::unique_ptr<PersonaSteeringHook> personaHook_;
   void stageDecodeRow(Sequence &s, uint32_t lane, uint32_t rowOffset, uint32_t tokenId);
 };
 

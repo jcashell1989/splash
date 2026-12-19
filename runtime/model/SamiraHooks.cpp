@@ -1,6 +1,9 @@
 #include "model/SamiraHooks.hpp"
 
+#include "AwakeClock.hpp"
 #include "StderrLine.hpp"
+
+#include <sys/stat.h>
 
 #include <algorithm>
 #include <charconv>
@@ -14,6 +17,33 @@ namespace splash::model {
 namespace {
 
 constexpr char kInteroMagic[4] = {'S', 'M', 'I', 'N'};
+constexpr char kPersonaMagic[4] = {'S', 'M', 'P', 'R'};
+constexpr double kScalePollIntervalMs = 2000.0;
+
+float clampScale(float v) noexcept {
+  if (!std::isfinite(v)) return 0.0f;
+  return std::clamp(v, 0.0f, 1.5f);
+}
+
+std::string_view trimWhitespace(std::string_view s) noexcept {
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) {
+    s.remove_prefix(1);
+  }
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) {
+    s.remove_suffix(1);
+  }
+  return s;
+}
+
+std::optional<float> parseNumberToken(std::string_view s) noexcept {
+  s = trimWhitespace(s);
+  if (s.empty()) return std::nullopt;
+  std::string copy(s);
+  char *end = nullptr;
+  const float val = std::strtof(copy.c_str(), &end);
+  if (!end || end != copy.c_str() + copy.size() || !std::isfinite(val)) return std::nullopt;
+  return val;
+}
 
 template <typename T> bool readExact(std::ifstream &in, T &value) {
   in.read(reinterpret_cast<char *>(&value), static_cast<std::streamsize>(sizeof(T)));
@@ -86,6 +116,176 @@ double round4(double v) noexcept {
 }
 
 } // namespace
+
+std::optional<float> PersonaSteeringHook::parseScaleText(std::string_view text, float defaultScale) noexcept {
+  text = trimWhitespace(text);
+  if (text.empty()) return std::nullopt;
+  if (text.front() != '{') {
+    if (auto num = parseNumberToken(text)) return clampScale(*num);
+    return std::nullopt;
+  }
+  auto findKeyValue = [&](std::string_view key) -> std::optional<std::string_view> {
+    size_t pos = 0;
+    while ((pos = text.find(key, pos)) != std::string_view::npos) {
+      size_t after = pos + key.size();
+      while (after < text.size() &&
+             (text[after] == ' ' || text[after] == '\t' || text[after] == '\r' || text[after] == '\n')) {
+        ++after;
+      }
+      if (after < text.size() && text[after] == ':') {
+        ++after;
+        while (after < text.size() &&
+               (text[after] == ' ' || text[after] == '\t' || text[after] == '\r' || text[after] == '\n')) {
+          ++after;
+        }
+        size_t end = after;
+        while (end < text.size() && text[end] != ',' && text[end] != '}') ++end;
+        return trimWhitespace(text.substr(after, end - after));
+      }
+      pos += key.size();
+    }
+    return std::nullopt;
+  };
+  if (auto enabled = findKeyValue("\"enabled\"")) {
+    if (*enabled == "false") return 0.0f;
+    if (*enabled != "true") return std::nullopt;
+  }
+  if (auto scale = findKeyValue("\"scale\"")) {
+    if (*scale == "null") {
+      if (auto enabled = findKeyValue("\"enabled\""); enabled && *enabled == "true") {
+        return clampScale(defaultScale);
+      }
+      return std::nullopt;
+    }
+    if (auto num = parseNumberToken(*scale)) return clampScale(*num);
+    return std::nullopt;
+  }
+  if (auto enabled = findKeyValue("\"enabled\""); enabled && *enabled == "true") {
+    return clampScale(defaultScale);
+  }
+  return std::nullopt;
+}
+
+std::unique_ptr<PersonaSteeringHook> PersonaSteeringHook::fromEnv(uint32_t expectedHiddenDim) {
+  const char *binEnv = std::getenv("SPLASH_PERSONA_BIN");
+  if (!binEnv || !*binEnv) return nullptr;
+  float defaultScale = 0.65f;
+  if (const char *scaleEnv = std::getenv("SPLASH_PERSONA_SCALE"); scaleEnv && *scaleEnv) {
+    if (auto parsed = parseNumberToken(scaleEnv)) defaultScale = clampScale(*parsed);
+  }
+  std::optional<std::filesystem::path> scaleFile;
+  if (const char *fileEnv = std::getenv("SPLASH_PERSONA_SCALE_FILE"); fileEnv && *fileEnv) {
+    scaleFile = std::filesystem::path(fileEnv);
+  }
+  return loadFromBinary(std::filesystem::path(binEnv), expectedHiddenDim, defaultScale, std::move(scaleFile));
+}
+
+std::unique_ptr<PersonaSteeringHook>
+PersonaSteeringHook::loadFromBinary(const std::filesystem::path &binPath, uint32_t expectedHiddenDim,
+                                    float defaultScale, std::optional<std::filesystem::path> scaleFile) {
+  std::ifstream in(binPath, std::ios::binary);
+  if (!in) {
+    writeStderrLine("samira persona hook: failed to open " + binPath.string());
+    return nullptr;
+  }
+  char magic[4]{};
+  in.read(magic, 4);
+  uint32_t version = 0, hiddenDim = 0, normMode = 0, rmsPreserving = 0, scope = 0, layerCount = 0;
+  float thinkScale = 0.0f, replyScale = 0.0f;
+  if (!in || std::memcmp(magic, kPersonaMagic, 4) != 0 || !readExact(in, version) || version != 1 ||
+      !readExact(in, hiddenDim) || !readExact(in, normMode) || !readExact(in, rmsPreserving) ||
+      !readExact(in, scope) || !readExact(in, thinkScale) || !readExact(in, replyScale) ||
+      !readExact(in, layerCount)) {
+    writeStderrLine("samira persona hook: invalid header in " + binPath.string());
+    return nullptr;
+  }
+  if (hiddenDim != expectedHiddenDim || normMode > 1 || rmsPreserving > 1 || scope > 3 || layerCount == 0 ||
+      layerCount > kSamiraMaxPersonaLayers || !std::isfinite(thinkScale) || !std::isfinite(replyScale) ||
+      thinkScale < 0.0f || thinkScale > 2.0f || replyScale < 0.0f || replyScale > 2.0f) {
+    writeStderrLine("samira persona hook: incompatible metadata or hiddenDim=" + std::to_string(hiddenDim) +
+                    " expected=" + std::to_string(expectedHiddenDim));
+    return nullptr;
+  }
+
+  auto hook = std::make_unique<PersonaSteeringHook>();
+  hook->hiddenDim_ = hiddenDim;
+  hook->normMode_ = normMode;
+  hook->rmsPreserving_ = rmsPreserving != 0;
+  hook->scope_ = scope;
+  hook->thinkScale_ = thinkScale;
+  hook->replyScale_ = replyScale;
+  hook->defaultScale_ = clampScale(defaultScale);
+  hook->liveScale_ = hook->defaultScale_;
+  hook->scaleFile_ = std::move(scaleFile);
+
+  for (uint32_t i = 0; i < layerCount; ++i) {
+    uint32_t layerIdx = 0;
+    std::vector<float> delta;
+    if (!readExact(in, layerIdx) || layerIdx >= 256 || hook->layerDeltas_.contains(layerIdx) ||
+        !readFloats(in, delta, hiddenDim)) {
+      writeStderrLine("samira persona hook: invalid or duplicate layer delta in " + binPath.string());
+      return nullptr;
+    }
+    hook->layerDeltas_.emplace(layerIdx, std::move(delta));
+  }
+  if (in.peek() != std::char_traits<char>::eof()) {
+    writeStderrLine("samira persona hook: unexpected trailing bytes in " + binPath.string());
+    return nullptr;
+  }
+  static_cast<void>(hook->liveScale(true));
+  writeStderrLine("samira persona hook: loaded " + std::to_string(hook->layerDeltas_.size()) +
+                  " layers (hidden=" + std::to_string(hiddenDim) +
+                  ", scale=" + std::to_string(hook->liveScale_) + ")");
+  return hook;
+}
+
+float PersonaSteeringHook::liveScale(bool force) {
+  if (!scaleFile_) return liveScale_;
+  const double now = awakeMilliseconds();
+  if (!force && (now - lastPollMs_) < kScalePollIntervalMs) return liveScale_;
+  lastPollMs_ = now;
+
+  struct stat st {};
+  if (::stat(scaleFile_->c_str(), &st) != 0) return liveScale_;
+  const int64_t mSec = static_cast<int64_t>(st.st_mtimespec.tv_sec);
+  const int64_t mNsec = static_cast<int64_t>(st.st_mtimespec.tv_nsec);
+  const int64_t sz = static_cast<int64_t>(st.st_size);
+  const uint64_t ino = static_cast<uint64_t>(st.st_ino);
+  if (hasFileSig_ && mSec == fileMtimeSec_ && mNsec == fileMtimeNsec_ && sz == fileSize_ && ino == fileIno_) {
+    return liveScale_;
+  }
+  hasFileSig_ = true;
+  fileMtimeSec_ = mSec;
+  fileMtimeNsec_ = mNsec;
+  fileSize_ = sz;
+  fileIno_ = ino;
+
+  std::ifstream in(*scaleFile_);
+  if (!in) return liveScale_;
+  std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  if (auto parsed = parseScaleText(text, defaultScale_)) {
+    liveScale_ = *parsed;
+  }
+  return liveScale_;
+}
+
+float PersonaSteeringHook::gainFor(const PersonaPhaseState &phase, float scale) const noexcept {
+  if (phase.inToolCall) return 0.0f;
+  const float s = clampScale(scale);
+  if (s <= 1e-6f) return 0.0f;
+  switch (scope_) {
+  case 0: // dual_phase
+    return s * (phase.inThink ? thinkScale_ : replyScale_);
+  case 1: // reply_only
+    return phase.inThink ? 0.0f : s;
+  case 2: // think_only
+    return phase.inThink ? s : 0.0f;
+  case 3: // all_decode
+    return s;
+  default:
+    return 0.0f;
+  }
+}
 
 std::unique_ptr<InteroceptionHook> InteroceptionHook::fromEnv(uint32_t expectedHiddenDim) {
   const char *raw = std::getenv("SPLASH_INTEROCEPTION_BIN");

@@ -8,6 +8,7 @@
 #include "model/ResidentDecoder.hpp"
 #include "model/WeightSource.hpp"
 #include "ops/HybridText.hpp"
+#include "ops/HyperConnection.hpp"
 #include "ops/SparseSelect.hpp"
 
 #include <algorithm>
@@ -1720,6 +1721,107 @@ void verifyThinkingBudget(MetalBackend &backend, const std::filesystem::path &di
   for (const auto &item : items) decoder.end(item.requestId);
 }
 
+void hyperPersonaSteer(MetalBackend &backend) {
+  constexpr uint32_t kStreamCount = 3;
+  constexpr uint32_t kHidden = 3072;
+  constexpr uint32_t kWidth = kStreamCount * kHidden;
+  constexpr uint32_t kRows = 3; // lane 0: rows 0..1 (gain=0.65), lane 1: row 2 (gain=0.0)
+
+  std::mt19937 rng(20261219);
+  std::normal_distribution<float> dist(0.0f, 1.0f);
+  const float streamScales[kStreamCount] = {1.0f, 10.0f, 100.0f};
+
+  std::vector<float> orig(kRows * kWidth);
+  for (uint32_t r = 0; r < kRows; ++r) {
+    for (uint32_t s = 0; s < kStreamCount; ++s) {
+      for (uint32_t d = 0; d < kHidden; ++d) {
+        orig[r * kWidth + s * kHidden + d] = dist(rng) * streamScales[s];
+      }
+    }
+  }
+  std::vector<float> delta(kWidth);
+  double dNormSq = 0.0;
+  for (float &v : delta) {
+    v = dist(rng);
+    dNormSq += double(v) * double(v);
+  }
+  const float dScale = static_cast<float>(0.12 / std::sqrt(dNormSq));
+  for (float &v : delta) v *= dScale;
+
+  const uint32_t laneFirst[2] = {0, 2};
+  const uint32_t laneRows[2] = {2, 1};
+  const float laneGains[2] = {0.65f, 0.0f};
+
+  // Case A: relative (normMode=0) + per-stream RMS preserving
+  {
+    auto streamsBuf = sharedBuffer(backend, orig.size() * sizeof(float));
+    auto deltaBuf = sharedBuffer(backend, delta.size() * sizeof(float));
+    std::memcpy(streamsBuf.contents(), orig.data(), orig.size() * sizeof(float));
+    std::memcpy(deltaBuf.contents(), delta.data(), delta.size() * sizeof(float));
+
+    CommandGraph graph(8);
+    splash::ops::HyperConnection::addPersonaSteer(graph, streamsBuf, deltaBuf, laneFirst, laneRows, laneGains, kRows,
+                                                  kStreamCount, kHidden, 0u, true);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+
+    const auto *got = static_cast<const float *>(streamsBuf.contents());
+    // Lane 1 (row 2) has gain=0 and must be bit-for-bit identical
+    for (uint32_t i = 0; i < kWidth; ++i) {
+      require(got[2 * kWidth + i] == orig[2 * kWidth + i], "zero-gain lane modified by persona steer");
+    }
+    // Lane 0 (rows 0, 1) must match CPU fp64 per-stream RMS-preserving reference and preserve each stream RMS
+    for (uint32_t r = 0; r < 2; ++r) {
+      for (uint32_t s = 0; s < kStreamCount; ++s) {
+        const uint32_t off = r * kWidth + s * kHidden;
+        double sumSq = 0.0;
+        for (uint32_t d = 0; d < kHidden; ++d) sumSq += double(orig[off + d]) * double(orig[off + d]);
+        const double origNorm = std::sqrt(sumSq + 1e-8);
+        const double origRms = std::sqrt(sumSq / double(kHidden) + 1e-8);
+        const double sc = double(laneGains[0]) * origNorm;
+        double newSumSq = 0.0;
+        for (uint32_t d = 0; d < kHidden; ++d) {
+          const double y = double(orig[off + d]) + sc * double(delta[s * kHidden + d]);
+          newSumSq += y * y;
+        }
+        const double newRms = std::sqrt(newSumSq / double(kHidden) + 1e-8);
+        const double factor = origRms / newRms;
+        double gotSq = 0.0;
+        double maxRelErr = 0.0;
+        for (uint32_t d = 0; d < kHidden; ++d) {
+          const double want = (double(orig[off + d]) + sc * double(delta[s * kHidden + d])) * factor;
+          const double g = double(got[off + d]);
+          gotSq += g * g;
+          maxRelErr = std::max(maxRelErr, std::abs(g - want) / std::max(1.0, origRms));
+        }
+        const double gotRms = std::sqrt(gotSq / double(kHidden));
+        require(maxRelErr < 1e-4, "per-stream RMS-preserving steer mismatch");
+        require(std::abs(gotRms - origRms) / origRms < 1e-4, "per-stream RMS not preserved");
+      }
+    }
+  }
+
+  // Case B: absolute (normMode=1) + additive (rmsPreserving=false)
+  {
+    auto streamsBuf = sharedBuffer(backend, orig.size() * sizeof(float));
+    auto deltaBuf = sharedBuffer(backend, delta.size() * sizeof(float));
+    std::memcpy(streamsBuf.contents(), orig.data(), orig.size() * sizeof(float));
+    std::memcpy(deltaBuf.contents(), delta.data(), delta.size() * sizeof(float));
+
+    CommandGraph graph(8);
+    splash::ops::HyperConnection::addPersonaSteer(graph, streamsBuf, deltaBuf, laneFirst, laneRows, laneGains, kRows,
+                                                  kStreamCount, kHidden, 1u, false);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+
+    const auto *got = static_cast<const float *>(streamsBuf.contents());
+    for (uint32_t r = 0; r < 2; ++r) {
+      for (uint32_t i = 0; i < kWidth; ++i) {
+        const float want = orig[r * kWidth + i] + laneGains[0] * delta[i];
+        require(std::fabs(got[r * kWidth + i] - want) < 1e-3f, "absolute additive persona steer mismatch");
+      }
+    }
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1742,6 +1844,7 @@ int main(int argc, char **argv) {
     q8Prefill(backend);
     multiRequestKernels(backend);
     attentionSplitBoundaryParity(backend);
+    hyperPersonaSteer(backend);
     if (argc >= 3) {
       verifyMixedBatch(backend, argv[2], argc == 4 ? splash::model::NemoChonk::minimumExpertMemoryBytes() : 0);
       verifyThinkingBudget(backend, argv[2]);

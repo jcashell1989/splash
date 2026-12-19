@@ -5,6 +5,7 @@
 #include "model/LatentExpertStore.hpp"
 #include "model/Model.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
+#include "model/SamiraHooks.hpp"
 #include "model/WeightImages.hpp"
 #include "ops/HybridText.hpp"
 #include "ops/HyperConnection.hpp"
@@ -1567,7 +1568,12 @@ struct NemoChonk::Impl final {
   std::vector<MetalBuffer> captureBuffers;
   std::vector<uint8_t> captureWritten;
   uint32_t captureCapacityRows = 0;
+  bool capturePrefill = false;
   bool captureValid = false;
+  std::vector<uint32_t> personaSlotForLoadedLayer;
+  std::vector<MetalBuffer> personaDeltaBuffers;
+  uint32_t personaNormMode = 0;
+  bool personaRmsPreserving = true;
 
   struct ImageRow {
     uint32_t offset, count;
@@ -1578,6 +1584,7 @@ struct NemoChonk::Impl final {
     bool predict = false;
     uint32_t batchRowOffset = 0, batchRows = 0;
     uint32_t verifyOffset = 0, verifyCount = 0;
+    float personaGain = 0.0f;
     uint32_t predSlot = 0;
     bool usedGpuArgmax = false, hasLogits = false, hasFiltered = false, hasDraftFiltered = false;
     std::vector<ops::DeltaProductState> states;
@@ -1774,6 +1781,7 @@ struct NemoChonk::Impl final {
     }
     lane.used = lane.pending = 0;
     lane.batchRowOffset = lane.batchRows = lane.verifyOffset = lane.verifyCount = lane.predSlot = 0;
+    lane.personaGain = 0.0f;
     lane.usedGpuArgmax = lane.hasLogits = lane.hasFiltered = lane.hasDraftFiltered = false;
   }
 
@@ -1992,8 +2000,24 @@ struct NemoChonk::Impl final {
       }
       pendingWriter = &m.writer;
     };
-    captureValid = (phase == Phase::Decode && !captureBuffers.empty() && totalRows <= captureCapacityRows);
+    captureValid =
+        ((phase == Phase::Decode || capturePrefill) && !captureBuffers.empty() && totalRows <= captureCapacityRows);
     std::fill(captureWritten.begin(), captureWritten.end(), 0);
+    bool steerActive = false;
+    std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH> steerLaneFirst{};
+    std::array<uint32_t, SPLASH_MAXIMUM_BATCH_WIDTH> steerLaneRows{};
+    std::array<float, SPLASH_MAXIMUM_BATCH_WIDTH> steerLaneGains{};
+    uint32_t steerLaneCount = 0;
+    if (phase == Phase::Decode && !personaDeltaBuffers.empty() && batch.size() <= SPLASH_MAXIMUM_BATCH_WIDTH) {
+      for (const auto &item : batch) {
+        const auto &L = lanes[item.lane];
+        steerLaneFirst[steerLaneCount] = L.batchRowOffset;
+        steerLaneRows[steerLaneCount] = L.batchRows;
+        steerLaneGains[steerLaneCount] = L.personaGain;
+        if (std::fabs(L.personaGain) > 1e-6f) steerActive = true;
+        ++steerLaneCount;
+      }
+    }
     for (size_t layerIdx = 0; layerIdx < weights.layers.size(); ++layerIdx) {
       const auto &layer = weights.layers[layerIdx];
       bool inputReady = false;
@@ -2050,6 +2074,20 @@ struct NemoChonk::Impl final {
         ops::HyperConnection::addStreamCopy(graph, text.streams, captureBuffers[slot], totalRows,
                                             NemoChonk::streamWidth);
         captureWritten[slot] = 1;
+      }
+      if (steerActive && layerIdx < personaSlotForLoadedLayer.size() &&
+          personaSlotForLoadedLayer[layerIdx] != UINT32_MAX) {
+        const uint32_t slot = personaSlotForLoadedLayer[layerIdx];
+        if (pendingWriter) {
+          text.write(graph, *pendingWriter, totalRows);
+          pendingWriter = nullptr;
+        }
+        ops::HyperConnection::addPersonaSteer(
+            graph, text.streams, personaDeltaBuffers[slot],
+            std::span<const uint32_t>(steerLaneFirst.data(), steerLaneCount),
+            std::span<const uint32_t>(steerLaneRows.data(), steerLaneCount),
+            std::span<const float>(steerLaneGains.data(), steerLaneCount), totalRows, NemoChonk::streamCount,
+            NemoChonk::streamHidden, personaNormMode, personaRmsPreserving);
       }
     }
 
@@ -2246,11 +2284,13 @@ void NemoChonk::reset(bool predict, uint32_t lane) {
 
 void NemoChonk::dropImages(uint32_t lane) { impl_->laneAt(lane).images.clear(); }
 
-bool NemoChonk::setCaptureLayers(std::vector<uint32_t> canonicalLayers) {
+bool NemoChonk::setCaptureLayers(std::vector<uint32_t> canonicalLayers, uint32_t prefillRowCap) {
   impl_->captureBuffers.clear();
   impl_->captureWritten.clear();
   impl_->captureSlotForLoadedLayer.assign(impl_->weights.layers.size(), UINT32_MAX);
-  impl_->captureCapacityRows = impl_->numLanes * Impl::verifyRows;
+  impl_->capturePrefill = prefillRowCap > 0;
+  impl_->captureCapacityRows =
+      prefillRowCap > 0 ? std::min(prefillRowCap, impl_->capacity) : (impl_->numLanes * Impl::verifyRows);
   impl_->captureValid = false;
   for (uint32_t canonical : canonicalLayers) {
     size_t matchedIdx = impl_->weights.layers.size();
@@ -2286,6 +2326,48 @@ const float *NemoChonk::capturedStreamRow(size_t captureIndex, uint32_t laneInde
   if (rowOffset >= L.batchRows || L.batchRowOffset + rowOffset >= impl_->captureCapacityRows) return nullptr;
   const auto *base = static_cast<const float *>(impl_->captureBuffers[captureIndex].contents());
   return base + size_t{L.batchRowOffset + rowOffset} * streamWidth;
+}
+
+bool NemoChonk::setPersonaHook(const PersonaSteeringHook *hook) {
+  impl_->personaDeltaBuffers.clear();
+  impl_->personaSlotForLoadedLayer.assign(impl_->weights.layers.size(), UINT32_MAX);
+  for (auto &L : impl_->lanes) L.personaGain = 0.0f;
+  if (!hook) return true;
+  if (hook->hiddenDim() != streamWidth) return false;
+  impl_->personaNormMode = hook->normMode();
+  impl_->personaRmsPreserving = hook->rmsPreserving();
+  for (const auto &[canonical, delta] : hook->layerDeltas()) {
+    if (delta.size() != streamWidth) {
+      impl_->personaDeltaBuffers.clear();
+      impl_->personaSlotForLoadedLayer.assign(impl_->weights.layers.size(), UINT32_MAX);
+      return false;
+    }
+    size_t matchedIdx = impl_->weights.layers.size();
+    for (size_t i = 0; i < impl_->weights.layers.size(); ++i) {
+      if (impl_->weights.layers[i].canonicalLayer == canonical) {
+        matchedIdx = i;
+        break;
+      }
+    }
+    if (matchedIdx == impl_->weights.layers.size() ||
+        impl_->personaSlotForLoadedLayer[matchedIdx] != UINT32_MAX) {
+      impl_->personaDeltaBuffers.clear();
+      impl_->personaSlotForLoadedLayer.assign(impl_->weights.layers.size(), UINT32_MAX);
+      return false;
+    }
+    const uint32_t slot = static_cast<uint32_t>(impl_->personaDeltaBuffers.size());
+    impl_->personaSlotForLoadedLayer[matchedIdx] = slot;
+    MetalBuffer buf = impl_->backend.allocateBuffer(uint64_t{streamWidth} * sizeof(float),
+                                                    metal::BufferStorage::Shared,
+                                                    "nemochonk_persona_L" + std::to_string(canonical));
+    std::memcpy(buf.contents(), delta.data(), delta.size() * sizeof(float));
+    impl_->personaDeltaBuffers.push_back(std::move(buf));
+  }
+  return true;
+}
+
+void NemoChonk::setLaneSteerGain(uint32_t laneIndex, float gain) {
+  impl_->laneAt(laneIndex).personaGain = std::isfinite(gain) ? gain : 0.0f;
 }
 
 void NemoChonk::prepareImages(const ModelRequest &request, uint32_t laneIndex) {

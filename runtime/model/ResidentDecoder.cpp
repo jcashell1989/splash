@@ -88,6 +88,7 @@ struct ResidentDecoder::Sequence final {
         images(!request.images.empty()), scoreTokens(request.scoreTokens.begin(), request.scoreTokens.end()) {
     if (request.thinkingBudget) budget = *request.thinkingBudget;
     interoception.inThink = thinking;
+    personaPhase.reset(thinking);
   }
 
   SamplingParameters sampling;
@@ -108,6 +109,7 @@ struct ResidentDecoder::Sequence final {
     std::vector<float> row;
   };
   InteroceptionState interoception;
+  PersonaPhaseState personaPhase;
   std::vector<PendingObs> pendingObs;
 
   bool hasPenalties() const {
@@ -186,7 +188,9 @@ struct ResidentDecoder::Sequence final {
   }
 
   void accept(uint32_t token, ModelStepResult &result) {
-    if (token == kEndThink || stopsThinking(token)) thinking = false;
+    const bool closesThink = token == kEndThink || stopsThinking(token);
+    if (closesThink) thinking = false;
+    personaPhase.observeToken(token, kThink, kCall, closesThink);
     if (hasPenalties()) ++counts[token];
     // Frequent upper-range tokens keep full-vocabulary drafting active.
     if (token >= NemoChonk::compactDraftRows) fullDraftRemaining = 32;
@@ -494,6 +498,11 @@ ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesy
                       " unavailable in loaded NemoChonk checkpoint; disabling hook");
       interoceptionHook_.reset();
     }
+  }
+  personaHook_ = PersonaSteeringHook::fromEnv(NemoChonk::streamWidth);
+  if (personaHook_ && !model_.setPersonaHook(personaHook_.get())) {
+    writeStderrLine("samira persona hook: one or more canonical layers unavailable in loaded NemoChonk checkpoint; disabling hook");
+    personaHook_.reset();
   }
 }
 
@@ -846,9 +855,13 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
   batch.reserve(continuing.size());
   active.reserve(continuing.size());
   lookupBuffers.reserve(continuing.size());
+  const float livePersonaScale = personaHook_ ? personaHook_->liveScale() : 0.0f;
   for (const auto &c : continuing) {
     const auto &item = items[c.itemIndex];
     auto &s = *sequences_.at(c.requestId);
+    if (personaHook_) {
+      model_.setLaneSteerGain(c.lane, personaHook_->gainFor(s.personaPhase, livePersonaScale));
+    }
     auto &result = step->results[c.itemIndex];
     uint32_t count = model_.hasPredictor() ? s.targetProposals(activeLanes) : 0u;
     uint32_t extCount = 0;
@@ -868,7 +881,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
         std::vector<uint32_t> valid;
         valid.reserve(rawProps.size());
         for (uint32_t t : rawProps) {
-          if (t == kEnd || s.stopsThinking(t) || !s.tokenAllowed(t)) break;
+          if (t == kEnd || s.stopsThinking(t) || (personaHook_ && t == kCall) || !s.tokenAllowed(t)) break;
           valid.push_back(t);
         }
         if (valid.size() >= 2) {
@@ -948,10 +961,10 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
               r.finished = true;
               break;
             }
-            // Stop speculation at </think> so the next step runs with the
-            // updated non-thinking allowMask (disabling </think>, enabling tools).
+            // Stop speculation at </think> (or [TOOL_CALLS] when steering) so the next
+            // step runs with updated allowMask and zeroed tool-call steering gain.
             const uint32_t propToken = e.isLookup ? e.lookupTokens[j] : model_.proposal(j, e.lane);
-            if (s.stopsThinking(next) || next != propToken) {
+            if (s.stopsThinking(next) || (personaHook_ && next == kCall) || next != propToken) {
               s.pendingToken = next;
               break;
             }
@@ -986,7 +999,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
               copyBonusLogits = false;
               break;
             }
-            if (s.stopsThinking(*ver.token)) {
+            if (s.stopsThinking(*ver.token) || (personaHook_ && *ver.token == kCall)) {
               s.pendingToken = *ver.token;
               copyBonusLogits = false;
               break;
