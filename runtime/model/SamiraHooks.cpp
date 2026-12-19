@@ -35,34 +35,38 @@ std::string_view trimWhitespace(std::string_view s) noexcept {
   return s;
 }
 
-std::optional<float> parseNumberToken(std::string_view s) noexcept {
-  s = trimWhitespace(s);
-  if (s.empty() || s.size() > 64) return std::nullopt;
+bool isValidJsonNumberSyntax(std::string_view s) noexcept {
+  if (s.empty() || s.size() > 64) return false;
   // Strict JSON number grammar: -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
   size_t i = 0;
   if (s[i] == '-') {
     ++i;
-    if (i == s.size()) return std::nullopt;
+    if (i == s.size()) return false;
   }
   if (s[i] == '0') {
     ++i;
   } else if (s[i] >= '1' && s[i] <= '9') {
     while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
   } else {
-    return std::nullopt;
+    return false;
   }
   if (i < s.size() && s[i] == '.') {
     ++i;
-    if (i == s.size() || s[i] < '0' || s[i] > '9') return std::nullopt;
+    if (i == s.size() || s[i] < '0' || s[i] > '9') return false;
     while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
   }
   if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) {
     ++i;
     if (i < s.size() && (s[i] == '+' || s[i] == '-')) ++i;
-    if (i == s.size() || s[i] < '0' || s[i] > '9') return std::nullopt;
+    if (i == s.size() || s[i] < '0' || s[i] > '9') return false;
     while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
   }
-  if (i != s.size()) return std::nullopt;
+  return i == s.size();
+}
+
+std::optional<float> parseNumberToken(std::string_view s) noexcept {
+  s = trimWhitespace(s);
+  if (!isValidJsonNumberSyntax(s)) return std::nullopt;
   float val = 0.0f;
   const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), val, std::chars_format::general);
   if (ec != std::errc{} || ptr != s.data() + s.size() || !std::isfinite(val)) return std::nullopt;
@@ -158,7 +162,7 @@ bool consumeJsonValue(std::string_view text, size_t &pos, std::string_view &valS
     ++pos;
   }
   valSpan = text.substr(start, pos - start);
-  return parseNumberToken(valSpan).has_value();
+  return isValidJsonNumberSyntax(valSpan);
 }
 
 template <typename T> bool readExact(std::ifstream &in, T &value) {

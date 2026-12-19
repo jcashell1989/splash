@@ -1027,11 +1027,13 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
             }
             if (*next == kEnd) {
               r.finished = true;
+              copyBonusLogits = false;
               break;
             }
             if (s.stopsThinking(*next) ||
                 (personaHook_ && (*next == kThink || *next == kEndThink || *next == kCall)) ||
                 *next != model_.proposal(j, e.lane)) {
+              // Deferred to s.accept(*s.pendingToken, result) at the start of the next submit().
               s.pendingToken = *next;
               copyBonusLogits = false;
               break;
