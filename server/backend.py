@@ -360,6 +360,7 @@ class CallbackStreamer:
         # may yet begin in, each piece whether it is a tag's.
         self.emitted = []
         self.emitted_tags = []
+        self._emitted_tag_buf = ""
         self.pending = collections.deque()
         self.pending_length = 0
         self.stop_sequence = None
@@ -373,7 +374,18 @@ class CallbackStreamer:
             return
         self.emitted.append(text)
         if tag:
-            self.emitted_tags.append(text)
+            self._emitted_tag_buf += text
+            while self._emitted_tag_buf:
+                matched = next(
+                    (v for v in self.visible.values() if self._emitted_tag_buf.startswith(v)),
+                    None,
+                )
+                if matched is None:
+                    break
+                self.emitted_tags.append(matched)
+                self._emitted_tag_buf = self._emitted_tag_buf[len(matched) :]
+        else:
+            self._emitted_tag_buf = ""
         if tag or not self.spelled:
             # A tag's token ends any spelling of one before it. The end held
             # for a tag it might have begun is sent marked: text after the

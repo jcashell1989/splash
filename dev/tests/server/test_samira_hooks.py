@@ -234,5 +234,23 @@ class SamiraHooksTests(unittest.TestCase):
                 sample,
             )
 
+            # Unused stop prefix "]X" splits published "[/THINK]" across two sends -> still retained
+            published3 = []
+            streamer3 = backend.CallbackStreamer(
+                _FakeTok(),
+                published3.append,
+                stop_sequences=["]X", "STOP"],
+                tags=("[THINK]", "[/THINK]"),
+            )
+            streamer3.put_tokens([10, 11, 35, 12, 13])
+            self.assertEqual(streamer3.stop_sequence, "STOP")
+            self.assertIn("[/THINK]", streamer3.emitted_tags)
+            self.assertEqual(
+                backend._filter_stop_truncated_interoception(
+                    sample, streamer3.stop_sequence, streamer3, chat_format.TEKKEN, True, False
+                ),
+                sample,
+            )
+
 if __name__ == "__main__":
     unittest.main()
