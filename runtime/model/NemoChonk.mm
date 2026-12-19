@@ -57,6 +57,7 @@ struct FeedForward final {
 };
 
 struct Layer final {
+  uint32_t canonicalLayer = 0;
   std::optional<Mixer> mixer;
   std::optional<FeedForward> ffn;
 };
@@ -221,9 +222,12 @@ public:
   Weights load() const {
     Weights result;
     result.embedding = tensor("tok_embeddings.weight", {NemoChonk::vocabulary, WIDE_WIDTH});
+    uint32_t canonical = 0;
     for (size_t i = 0; i < kLayers.size(); ++i) {
       if (kLayers[i] == 'E') continue;
-      result.layers.push_back(loadLayer(i));
+      Layer layer = loadLayer(i);
+      layer.canonicalLayer = canonical++;
+      result.layers.push_back(std::move(layer));
     }
     result.readout = reader("wide_residual_readout.", "norm.");
     result.output = trunkMatrix("output", NemoChonk::vocabulary, WIDE_WIDTH);
@@ -811,7 +815,17 @@ public:
     result.embedding = tensorBf16(target_, "token_embd.weight", {WIDE_WIDTH, NemoChonk::vocabulary},
                                   NemoChonk::vocabulary, WIDE_WIDTH, true);
     result.layers.reserve(kGgufBlocks.size());
-    for (size_t b = 0; b < kGgufBlocks.size(); ++b) result.layers.push_back(loadBlock(b));
+    for (size_t b = 0; b < kGgufBlocks.size(); ++b) {
+      Layer layer = loadBlock(b);
+      // GGUF merges the leading (0+1, 2+3) and trailing (40+41, 42+43) dense pairs;
+      // map each GGUF block to the identical post-block Safetensors layer index.
+      if (b == 0) layer.canonicalLayer = 1;
+      else if (b == 1) layer.canonicalLayer = 3;
+      else if (b <= 37) layer.canonicalLayer = static_cast<uint32_t>(b + 2);
+      else if (b == 38) layer.canonicalLayer = 41;
+      else layer.canonicalLayer = 43;
+      result.layers.push_back(std::move(layer));
+    }
     result.readout = reader(target_, "hc_head_read.weight", "output_norm.weight");
     result.output = trunkMatrix(target_, "output.weight", NemoChonk::vocabulary, WIDE_WIDTH);
     if (hasPred) {
@@ -1549,13 +1563,9 @@ struct NemoChonk::Impl final {
   Weights weights;
   ops::HybridText text;
   static constexpr uint32_t verifyRows = 1 + maxExternalProposals;
-  std::vector<uint32_t> captureLayers;
-  std::array<uint32_t, NemoChonk::layerCount> captureSlotForLayer = [] {
-    std::array<uint32_t, NemoChonk::layerCount> a{};
-    a.fill(UINT32_MAX);
-    return a;
-  }();
+  std::vector<uint32_t> captureSlotForLoadedLayer;
   std::vector<MetalBuffer> captureBuffers;
+  std::vector<uint8_t> captureWritten;
   uint32_t captureCapacityRows = 0;
   bool captureValid = false;
 
@@ -1983,6 +1993,7 @@ struct NemoChonk::Impl final {
       pendingWriter = &m.writer;
     };
     captureValid = (phase == Phase::Decode && !captureBuffers.empty() && totalRows <= captureCapacityRows);
+    std::fill(captureWritten.begin(), captureWritten.end(), 0);
     for (size_t layerIdx = 0; layerIdx < weights.layers.size(); ++layerIdx) {
       const auto &layer = weights.layers[layerIdx];
       bool inputReady = false;
@@ -2029,13 +2040,16 @@ struct NemoChonk::Impl final {
           pendingWriter = &ffn.writer;
         }
       }
-      if (captureValid && layerIdx < captureSlotForLayer.size() && captureSlotForLayer[layerIdx] != UINT32_MAX) {
+      if (captureValid && layerIdx < captureSlotForLoadedLayer.size() &&
+          captureSlotForLoadedLayer[layerIdx] != UINT32_MAX) {
+        const uint32_t slot = captureSlotForLoadedLayer[layerIdx];
         if (pendingWriter) {
           text.write(graph, *pendingWriter, totalRows);
           pendingWriter = nullptr;
         }
-        ops::HyperConnection::addStreamCopy(graph, text.streams, captureBuffers[captureSlotForLayer[layerIdx]],
-                                            totalRows, NemoChonk::streamWidth);
+        ops::HyperConnection::addStreamCopy(graph, text.streams, captureBuffers[slot], totalRows,
+                                            NemoChonk::streamWidth);
+        captureWritten[slot] = 1;
       }
     }
 
@@ -2232,26 +2246,41 @@ void NemoChonk::reset(bool predict, uint32_t lane) {
 
 void NemoChonk::dropImages(uint32_t lane) { impl_->laneAt(lane).images.clear(); }
 
-void NemoChonk::setCaptureLayers(std::vector<uint32_t> layers) {
-  impl_->captureLayers.clear();
+bool NemoChonk::setCaptureLayers(std::vector<uint32_t> canonicalLayers) {
   impl_->captureBuffers.clear();
-  impl_->captureSlotForLayer.fill(UINT32_MAX);
+  impl_->captureWritten.clear();
+  impl_->captureSlotForLoadedLayer.assign(impl_->weights.layers.size(), UINT32_MAX);
   impl_->captureCapacityRows = impl_->numLanes * Impl::verifyRows;
   impl_->captureValid = false;
-  for (uint32_t layer : layers) {
-    if (layer >= impl_->captureSlotForLayer.size()) continue;
-    if (impl_->captureSlotForLayer[layer] != UINT32_MAX) continue;
-    const uint32_t slot = static_cast<uint32_t>(impl_->captureLayers.size());
-    impl_->captureSlotForLayer[layer] = slot;
-    impl_->captureLayers.push_back(layer);
+  for (uint32_t canonical : canonicalLayers) {
+    size_t matchedIdx = impl_->weights.layers.size();
+    for (size_t i = 0; i < impl_->weights.layers.size(); ++i) {
+      if (impl_->weights.layers[i].canonicalLayer == canonical) {
+        matchedIdx = i;
+        break;
+      }
+    }
+    if (matchedIdx == impl_->weights.layers.size()) {
+      impl_->captureBuffers.clear();
+      impl_->captureWritten.clear();
+      impl_->captureSlotForLoadedLayer.assign(impl_->weights.layers.size(), UINT32_MAX);
+      return false;
+    }
+    if (impl_->captureSlotForLoadedLayer[matchedIdx] != UINT32_MAX) continue;
+    const uint32_t slot = static_cast<uint32_t>(impl_->captureBuffers.size());
+    impl_->captureSlotForLoadedLayer[matchedIdx] = slot;
     impl_->captureBuffers.push_back(impl_->backend.allocateBuffer(
         uint64_t{impl_->captureCapacityRows} * streamWidth * sizeof(float), metal::BufferStorage::Shared,
-        "nemochonk_capture_L" + std::to_string(layer)));
+        "nemochonk_capture_L" + std::to_string(canonical)));
+    impl_->captureWritten.push_back(0);
   }
+  return true;
 }
 
 const float *NemoChonk::capturedStreamRow(size_t captureIndex, uint32_t laneIndex, uint32_t rowOffset) const noexcept {
-  if (!impl_->captureValid || captureIndex >= impl_->captureBuffers.size() || laneIndex >= impl_->lanes.size())
+  if (!impl_->captureValid || captureIndex >= impl_->captureBuffers.size() ||
+      captureIndex >= impl_->captureWritten.size() || !impl_->captureWritten[captureIndex] ||
+      laneIndex >= impl_->lanes.size())
     return nullptr;
   const auto &L = impl_->lanes[laneIndex];
   if (rowOffset >= L.batchRows || L.batchRowOffset + rowOffset >= impl_->captureCapacityRows) return nullptr;

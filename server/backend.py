@@ -147,6 +147,29 @@ def _parse_interoception(raw: str) -> dict | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+def _published_reasoning_open(streamer, chat_format, thinking: bool, may_call_tools: bool) -> bool:
+    """Whether reasoning remained open in text actually published past stop truncation."""
+    emitted_tags = getattr(streamer, "emitted_tags", None)
+    if emitted_tags is None or chat_format is None:
+        return bool(streamer.reasoning_open(chat_format, thinking, may_call_tools))
+    open_state = bool(thinking)
+    think_open = getattr(chat_format, "think_open", None)
+    think_close = getattr(chat_format, "think_close", None)
+    call_open = (
+        getattr(getattr(chat_format, "call_syntax", None), "call_open", None)
+        if may_call_tools and getattr(chat_format, "calls_end_reasoning", False)
+        else None
+    )
+    for tag in emitted_tags:
+        if think_open and tag == think_open:
+            open_state = True
+        elif think_close and tag == think_close:
+            open_state = False
+        elif call_open and tag == call_open:
+            open_state = False
+    return open_state
+
+
 def _filter_stop_truncated_interoception(
     interoception: dict | None,
     stop_sequence: str | None,
@@ -157,6 +180,8 @@ def _filter_stop_truncated_interoception(
 ) -> dict | None:
     if interoception is None or stop_sequence is None:
         return interoception
+    if _published_reasoning_open(streamer, chat_format, thinking, may_call_tools):
+        return None
     published_reasoning = streamer.count_reasoning_tokens(
         chat_format, thinking, may_call_tools
     )
@@ -334,6 +359,7 @@ class CallbackStreamer:
         # The text sent, as the tokens decode, and the text a stop sequence
         # may yet begin in, each piece whether it is a tag's.
         self.emitted = []
+        self.emitted_tags = []
         self.pending = collections.deque()
         self.pending_length = 0
         self.stop_sequence = None
@@ -346,6 +372,8 @@ class CallbackStreamer:
         if not text:
             return
         self.emitted.append(text)
+        if tag:
+            self.emitted_tags.append(text)
         if tag or not self.spelled:
             # A tag's token ends any spelling of one before it. The end held
             # for a tag it might have begun is sent marked: text after the

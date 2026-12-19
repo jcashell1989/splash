@@ -173,5 +173,66 @@ class SamiraHooksTests(unittest.TestCase):
         )
 
 
+    def test_stop_sequence_withholding_think_close_drops_interoception(self):
+        from unittest import mock
+        from server import chat_format
+
+        class _FakeBackend:
+            def __init__(self):
+                self._ids = {"[THINK]": 34, "[/THINK]": 35}
+                self._tok = {10: "visible ", 11: "hidden", 12: "answer", 13: "STOP"}
+
+            def token_to_id(self, text):
+                return self._ids.get(text)
+
+            def decode(self, ids, skip_special_tokens=True):
+                return "".join(self._tok.get(i, "") for i in ids)
+
+        class _FakeTok:
+            def __init__(self):
+                self.backend_tokenizer = _FakeBackend()
+            def decode(self, ids, **_kw):
+                return self.backend_tokenizer.decode(ids)
+
+        class _StepDec:
+            def step(self, be, tid):
+                return be._tok.get(tid, "")
+
+        with mock.patch.object(backend, "DecodeStream", side_effect=lambda **_kw: _StepDec()):
+            published = []
+            streamer = backend.CallbackStreamer(
+                _FakeTok(),
+                published.append,
+                stop_sequences=["hidden[/THINK]"],
+                tags=("[THINK]", "[/THINK]"),
+            )
+            streamer.put_tokens([10, 11, 35])
+            self.assertEqual("".join(published), "visible ")
+            self.assertEqual(streamer.stop_sequence, "hidden[/THINK]")
+            self.assertNotIn("[/THINK]", streamer.emitted_tags)
+            sample = {"layer": 20, "basis": "nc_b20_v1_5pc", "think_tokens": 2, "s": [0, 0, 0, 0, 0]}
+            self.assertIsNone(
+                backend._filter_stop_truncated_interoception(
+                    sample, streamer.stop_sequence, streamer, chat_format.TEKKEN, True, False
+                )
+            )
+
+            published2 = []
+            streamer2 = backend.CallbackStreamer(
+                _FakeTok(),
+                published2.append,
+                stop_sequences=["STOP"],
+                tags=("[THINK]", "[/THINK]"),
+            )
+            streamer2.put_tokens([10, 11, 35, 12, 13])
+            self.assertEqual(streamer2.stop_sequence, "STOP")
+            self.assertIn("[/THINK]", streamer2.emitted_tags)
+            self.assertEqual(
+                backend._filter_stop_truncated_interoception(
+                    sample, streamer2.stop_sequence, streamer2, chat_format.TEKKEN, True, False
+                ),
+                sample,
+            )
+
 if __name__ == "__main__":
     unittest.main()

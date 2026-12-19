@@ -484,12 +484,10 @@ ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesy
   interoceptionHook_ = InteroceptionHook::fromEnv(NemoChonk::streamWidth);
   if (interoceptionHook_) {
     const uint32_t layer = interoceptionHook_->layer();
-    if (layer == 0 || layer >= NemoChonk::layerCount) {
-      writeStderrLine("samira interoception hook: layer " + std::to_string(layer) +
-                      " out of range for NemoChonk (1.." + std::to_string(NemoChonk::layerCount - 1) + ")");
+    if (layer == 0 || layer >= NemoChonk::layerCount || !model_.setCaptureLayers({layer})) {
+      writeStderrLine("samira interoception hook: canonical layer " + std::to_string(layer) +
+                      " unavailable in loaded NemoChonk checkpoint; disabling hook");
       interoceptionHook_.reset();
-    } else {
-      model_.setCaptureLayers({layer});
     }
   }
 }

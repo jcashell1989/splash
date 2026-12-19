@@ -100,7 +100,7 @@ public:
   void reset(bool predict = false, uint32_t lane = 0);
   void prepareImages(const ModelRequest &request, uint32_t lane = 0);
   void dropImages(uint32_t lane = 0);
-  void setCaptureLayers(std::vector<uint32_t> layers);
+  [[nodiscard]] bool setCaptureLayers(std::vector<uint32_t> canonicalLayers);
   [[nodiscard]] const float *capturedStreamRow(size_t captureIndex, uint32_t lane,
                                                uint32_t rowOffset = 0) const noexcept;
   using DraftOptions = NemoDraftOptions;
