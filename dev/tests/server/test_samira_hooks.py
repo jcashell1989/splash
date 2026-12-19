@@ -209,7 +209,6 @@ class SamiraHooksTests(unittest.TestCase):
             streamer.put_tokens([10, 11, 35])
             self.assertEqual("".join(published), "visible ")
             self.assertEqual(streamer.stop_sequence, "hidden[/THINK]")
-            self.assertNotIn("[/THINK]", streamer.emitted_tags)
             sample = {"layer": 20, "basis": "nc_b20_v1_5pc", "think_tokens": 2, "s": [0, 0, 0, 0, 0]}
             self.assertIsNone(
                 backend._filter_stop_truncated_interoception(
@@ -226,7 +225,6 @@ class SamiraHooksTests(unittest.TestCase):
             )
             streamer2.put_tokens([10, 11, 35, 12, 13])
             self.assertEqual(streamer2.stop_sequence, "STOP")
-            self.assertIn("[/THINK]", streamer2.emitted_tags)
             self.assertEqual(
                 backend._filter_stop_truncated_interoception(
                     sample, streamer2.stop_sequence, streamer2, chat_format.TEKKEN, True, False
@@ -244,12 +242,89 @@ class SamiraHooksTests(unittest.TestCase):
             )
             streamer3.put_tokens([10, 11, 35, 12, 13])
             self.assertEqual(streamer3.stop_sequence, "STOP")
-            self.assertIn("[/THINK]", streamer3.emitted_tags)
             self.assertEqual(
                 backend._filter_stop_truncated_interoception(
                     sample, streamer3.stop_sequence, streamer3, chat_format.TEKKEN, True, False
                 ),
                 sample,
+            )
+
+    def test_calls_end_reasoning_stop_truncation(self):
+        from unittest import mock
+        from server import chat_format
+
+        class _QwenBackend:
+            def __init__(self):
+                self._ids = {
+                    "</think>": chat_format.QWEN.think_end_id,
+                    "<tool_call>": chat_format.QWEN.call_open_id,
+                }
+                self._tok = {
+                    10: "plan ",
+                    11: "step",
+                    12: "\n<function=search>",
+                    13: "arg",
+                    14: "STOP",
+                }
+
+            def token_to_id(self, text):
+                return self._ids.get(text)
+
+            def decode(self, ids, skip_special_tokens=True):
+                out = []
+                inv = {v: k for k, v in self._ids.items()}
+                for i in ids:
+                    if not skip_special_tokens and i in inv:
+                        out.append(inv[i])
+                    else:
+                        out.append(self._tok.get(i, ""))
+                return "".join(out)
+
+        class _QwenTok:
+            def __init__(self):
+                self.backend_tokenizer = _QwenBackend()
+
+            def decode(self, ids, skip_special_tokens=False, **_kw):
+                return self.backend_tokenizer.decode(ids, skip_special_tokens=skip_special_tokens)
+
+        class _StepDec:
+            def step(self, be, tid):
+                return be._tok.get(tid, "")
+
+        sample = {"layer": 20, "basis": "nc_b20_v1_5pc", "think_tokens": 2, "s": [0, 0, 0, 0, 0]}
+        call_tid = chat_format.QWEN.call_open_id
+        with mock.patch.object(backend, "DecodeStream", side_effect=lambda **_kw: _StepDec()):
+            # Tool call closes reasoning before STOP -> valid telemetry preserved
+            pub_ok = []
+            s_ok = backend.CallbackStreamer(
+                _QwenTok(),
+                pub_ok.append,
+                stop_sequences=["STOP"],
+                tags=chat_format.QWEN.tags,
+            )
+            s_ok.put_tokens([10, 11, call_tid, 12, 13, 14])
+            self.assertEqual(s_ok.stop_sequence, "STOP")
+            self.assertEqual(
+                backend._filter_stop_truncated_interoception(
+                    sample, s_ok.stop_sequence, s_ok, chat_format.QWEN, True, True
+                ),
+                sample,
+            )
+
+            # Stop sequence withholds "\n<function=" after <tool_call> -> reasoning still open -> dropped
+            pub_cut = []
+            s_cut = backend.CallbackStreamer(
+                _QwenTok(),
+                pub_cut.append,
+                stop_sequences=["\n<function="],
+                tags=chat_format.QWEN.tags,
+            )
+            s_cut.put_tokens([10, 11, call_tid, 12])
+            self.assertEqual(s_cut.stop_sequence, "\n<function=")
+            self.assertIsNone(
+                backend._filter_stop_truncated_interoception(
+                    sample, s_cut.stop_sequence, s_cut, chat_format.QWEN, True, True
+                )
             )
 
 if __name__ == "__main__":

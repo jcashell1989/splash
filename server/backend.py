@@ -21,7 +21,7 @@ from .diagnostics import print_status
 from .errors import APIError, CapacityError, ConstraintError, ContextLengthError
 from .latency import RequestLatency
 from .metrics import metrics_dict
-from .output import SPELLED_TAG_MARK, StopSearch, mark_spelled_tags
+from .output import ReasoningSplitter, SPELLED_TAG_MARK, StopSearch, mark_spelled_tags
 from .tool_schema import MAX_NAME_LENGTH, ToolPolicy, offers_calls
 
 # Engine outcomes whose message the engine words from its own limits and
@@ -149,25 +149,14 @@ def _parse_interoception(raw: str) -> dict | None:
 
 def _published_reasoning_open(streamer, chat_format, thinking: bool, may_call_tools: bool) -> bool:
     """Whether reasoning remained open in text actually published past stop truncation."""
-    emitted_tags = getattr(streamer, "emitted_tags", None)
-    if emitted_tags is None or chat_format is None:
+    published = getattr(streamer, "published", None)
+    if published is None or chat_format is None:
         return bool(streamer.reasoning_open(chat_format, thinking, may_call_tools))
-    open_state = bool(thinking)
-    think_open = getattr(chat_format, "think_open", None)
-    think_close = getattr(chat_format, "think_close", None)
-    call_open = (
-        getattr(getattr(chat_format, "call_syntax", None), "call_open", None)
-        if may_call_tools and getattr(chat_format, "calls_end_reasoning", False)
-        else None
-    )
-    for tag in emitted_tags:
-        if think_open and tag == think_open:
-            open_state = True
-        elif think_close and tag == think_close:
-            open_state = False
-        elif call_open and tag == call_open:
-            open_state = False
-    return open_state
+    splitter = ReasoningSplitter(thinking, may_call_tools, chat_format)
+    for chunk in published:
+        splitter.put(chunk)
+    splitter.finish()
+    return bool(splitter.reasoning)
 
 
 def _filter_stop_truncated_interoception(
@@ -359,8 +348,7 @@ class CallbackStreamer:
         # The text sent, as the tokens decode, and the text a stop sequence
         # may yet begin in, each piece whether it is a tag's.
         self.emitted = []
-        self.emitted_tags = []
-        self._emitted_tag_buf = ""
+        self.published = []
         self.pending = collections.deque()
         self.pending_length = 0
         self.stop_sequence = None
@@ -373,19 +361,6 @@ class CallbackStreamer:
         if not text:
             return
         self.emitted.append(text)
-        if tag:
-            self._emitted_tag_buf += text
-            while self._emitted_tag_buf:
-                matched = next(
-                    (v for v in self.visible.values() if self._emitted_tag_buf.startswith(v)),
-                    None,
-                )
-                if matched is None:
-                    break
-                self.emitted_tags.append(matched)
-                self._emitted_tag_buf = self._emitted_tag_buf[len(matched) :]
-        else:
-            self._emitted_tag_buf = ""
         if tag or not self.spelled:
             # A tag's token ends any spelling of one before it. The end held
             # for a tag it might have begun is sent marked: text after the
@@ -398,12 +373,14 @@ class CallbackStreamer:
         else:
             text, self.unmarked = mark_spelled_tags(self.unmarked + text, self.spelled)
         if text:
+            self.published.append(text)
             self.callback(text)
 
     def _flush(self):
         """Send the end of the output held for a tag it might have begun."""
         text, self.unmarked = self.unmarked, ""
         if text:
+            self.published.append(text)
             self.callback(text)
 
     def _send_pending(self, length, stop=False):

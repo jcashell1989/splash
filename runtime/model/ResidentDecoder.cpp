@@ -126,8 +126,13 @@ struct ResidentDecoder::Sequence final {
     return thinking && budget && generated + lookahead >= budget->tokens;
   }
 
+  bool closesThinkingToken(uint32_t token) const {
+    return token == kEndThink ||
+           (budget && ((!budget->end.empty() && token == budget->end.back()) || token == budget->alsoEnds));
+  }
+
   bool stopsThinking(uint32_t token) const {
-    return thinking && (token == kEndThink || (budget && (token == budget->end.back() || token == budget->alsoEnds)));
+    return thinking && closesThinkingToken(token);
   }
 
   bool predicts() const {
@@ -568,7 +573,7 @@ void ResidentDecoder::stageDecodeRow(Sequence &s, uint32_t lane, uint32_t rowOff
   if (!interoceptionHook_) return;
   Sequence::PendingObs obs;
   obs.tokenId = tokenId;
-  obs.stopsThinking = (tokenId == kEndThink) || s.stopsThinking(tokenId);
+  obs.stopsThinking = s.closesThinkingToken(tokenId);
   if (const float *row = model_.capturedStreamRow(0, lane, rowOffset)) {
     obs.row.assign(row, row + NemoChonk::streamWidth);
   }
