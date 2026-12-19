@@ -7,6 +7,7 @@
 #include "model/SafetensorsCheckpoint.hpp"
 #include "model/WeightImages.hpp"
 #include "ops/HybridText.hpp"
+#include "ops/HyperConnection.hpp"
 #include "ops/Pixtral.hpp"
 #include "ops/SparseSelect.hpp"
 
@@ -1548,6 +1549,15 @@ struct NemoChonk::Impl final {
   Weights weights;
   ops::HybridText text;
   static constexpr uint32_t verifyRows = 1 + maxExternalProposals;
+  std::vector<uint32_t> captureLayers;
+  std::array<uint32_t, 40> captureSlotForLayer = [] {
+    std::array<uint32_t, 40> a{};
+    a.fill(UINT32_MAX);
+    return a;
+  }();
+  std::vector<MetalBuffer> captureBuffers;
+  uint32_t captureCapacityRows = 0;
+  bool captureValid = false;
 
   struct ImageRow {
     uint32_t offset, count;
@@ -1972,7 +1982,9 @@ struct NemoChonk::Impl final {
       }
       pendingWriter = &m.writer;
     };
-    for (const auto &layer : weights.layers) {
+    captureValid = (phase == Phase::Decode && !captureBuffers.empty() && totalRows <= captureCapacityRows);
+    for (size_t layerIdx = 0; layerIdx < weights.layers.size(); ++layerIdx) {
+      const auto &layer = weights.layers[layerIdx];
       bool inputReady = false;
       if (layer.ffn && layer.ffn->shortcut) {
         if (layer.mixer) {
@@ -2002,20 +2014,28 @@ struct NemoChonk::Impl final {
                            });
         text.routedExecute(graph, rw, totalRows);
         pendingWriter = &ffn.writer;
-        continue;
+      } else {
+        if (layer.mixer) {
+          const auto &m = *layer.mixer;
+          if (!inputReady) emitRead(m.reader, text.input);
+          inputReady = false;
+          runMixer(m);
+        }
+        if (layer.ffn) {
+          const auto &ffn = *layer.ffn;
+          if (!inputReady) emitRead(ffn.reader, text.input);
+          text.dense(graph, ffn.up, ffn.down, totalRows);
+          if (ffn.shortcut) text.routed(graph, ffn.shortcut->weights, totalRows, isPrefillStep);
+          pendingWriter = &ffn.writer;
+        }
       }
-      if (layer.mixer) {
-        const auto &m = *layer.mixer;
-        if (!inputReady) emitRead(m.reader, text.input);
-        inputReady = false;
-        runMixer(m);
-      }
-      if (layer.ffn) {
-        const auto &ffn = *layer.ffn;
-        if (!inputReady) emitRead(ffn.reader, text.input);
-        text.dense(graph, ffn.up, ffn.down, totalRows);
-        if (ffn.shortcut) text.routed(graph, ffn.shortcut->weights, totalRows, isPrefillStep);
-        pendingWriter = &ffn.writer;
+      if (captureValid && layerIdx < captureSlotForLayer.size() && captureSlotForLayer[layerIdx] != UINT32_MAX) {
+        if (pendingWriter) {
+          text.write(graph, *pendingWriter, totalRows);
+          pendingWriter = nullptr;
+        }
+        ops::HyperConnection::addStreamCopy(graph, text.streams, captureBuffers[captureSlotForLayer[layerIdx]],
+                                            totalRows, NemoChonk::streamWidth);
       }
     }
 
@@ -2211,6 +2231,33 @@ void NemoChonk::reset(bool predict, uint32_t lane) {
 }
 
 void NemoChonk::dropImages(uint32_t lane) { impl_->laneAt(lane).images.clear(); }
+
+void NemoChonk::setCaptureLayers(std::vector<uint32_t> layers) {
+  impl_->captureLayers.clear();
+  impl_->captureBuffers.clear();
+  impl_->captureSlotForLayer.fill(UINT32_MAX);
+  impl_->captureCapacityRows = impl_->numLanes * Impl::verifyRows;
+  impl_->captureValid = false;
+  for (uint32_t layer : layers) {
+    if (layer >= impl_->captureSlotForLayer.size()) continue;
+    if (impl_->captureSlotForLayer[layer] != UINT32_MAX) continue;
+    const uint32_t slot = static_cast<uint32_t>(impl_->captureLayers.size());
+    impl_->captureSlotForLayer[layer] = slot;
+    impl_->captureLayers.push_back(layer);
+    impl_->captureBuffers.push_back(impl_->backend.allocateBuffer(
+        uint64_t{impl_->captureCapacityRows} * streamWidth * sizeof(float), metal::BufferStorage::Shared,
+        "nemochonk_capture_L" + std::to_string(layer)));
+  }
+}
+
+const float *NemoChonk::capturedStreamRow(size_t captureIndex, uint32_t laneIndex, uint32_t rowOffset) const noexcept {
+  if (!impl_->captureValid || captureIndex >= impl_->captureBuffers.size() || laneIndex >= impl_->lanes.size())
+    return nullptr;
+  const auto &L = impl_->lanes[laneIndex];
+  if (rowOffset >= L.batchRows || L.batchRowOffset + rowOffset >= impl_->captureCapacityRows) return nullptr;
+  const auto *base = static_cast<const float *>(impl_->captureBuffers[captureIndex].contents());
+  return base + size_t{L.batchRowOffset + rowOffset} * streamWidth;
+}
 
 void NemoChonk::prepareImages(const ModelRequest &request, uint32_t laneIndex) {
   auto &model = *impl_;

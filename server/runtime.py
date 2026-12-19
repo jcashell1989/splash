@@ -22,7 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from typing import BinaryIO, Callable, Protocol, Sequence, TypeAlias
 
-from . import diagnostics, supervision
+from . import diagnostics, samira_hooks, supervision
 from . import protocol as wire
 from .crash_trace import CrashTraceRing
 
@@ -709,7 +709,9 @@ class MultiplexedRuntime:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             bufsize=0,
-            env=dict(os.environ, SPLASH_ENGINE_STOPPED_BY_PARENT="1"),
+            env=samira_hooks.prepare_engine_env(
+                dict(os.environ, SPLASH_ENGINE_STOPPED_BY_PARENT="1")
+            ),
         )
 
     @property

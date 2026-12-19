@@ -1116,6 +1116,8 @@ public:
   // after the row's path, the rows ascending and each row's tokens in order.
   [[nodiscard]] virtual std::optional<std::string>
   provideMask(uint64_t requestId, std::span<const uint32_t> words, std::span<const uint32_t> forced) = 0;
+  // Optional compact JSON telemetry captured for a completed request (empty when disabled).
+  [[nodiscard]] virtual std::string takeInteroceptionJson(uint64_t /*requestId*/) { return {}; }
   virtual void end(uint64_t requestId) = 0;
 };
 

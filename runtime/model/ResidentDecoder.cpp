@@ -86,6 +86,7 @@ struct ResidentDecoder::Sequence final {
         thinking(!request.prompt.empty() && request.prompt.back() == kThink),
         images(!request.images.empty()), scoreTokens(request.scoreTokens.begin(), request.scoreTokens.end()) {
     if (request.thinkingBudget) budget = *request.thinkingBudget;
+    interoception.inThink = thinking;
   }
 
   SamplingParameters sampling;
@@ -100,6 +101,7 @@ struct ResidentDecoder::Sequence final {
   std::unordered_map<uint32_t, uint32_t> counts;
   std::optional<uint32_t> pendingToken;
   std::optional<uint32_t> lane;
+  InteroceptionState interoception;
 
   bool hasPenalties() const {
     return sampling.presencePenalty || sampling.frequencyPenalty || sampling.repetitionPenalty != 1;
@@ -472,6 +474,10 @@ ResidentDecoder::ResidentDecoder(metal::MetalBackend &backend, const std::filesy
       model_(backend, directory, context, commandRows_, imagePatches, lanes, quantizeTrunk, expertStreaming),
       laneOwner_(lanes) {
   telemetry_.visionArenaBytes = model_.visionArenaBytes();
+  interoceptionHook_ = InteroceptionHook::fromEnv(NemoChonk::streamWidth);
+  if (interoceptionHook_) {
+    model_.setCaptureLayers({interoceptionHook_->layer()});
+  }
 }
 
 ResidentDecoder::~ResidentDecoder() = default;
@@ -544,6 +550,32 @@ StateAdmission ResidentDecoder::resume(const ModelRequest &request) {
   laneOwner_[lane] = request.id;
   sequence.lane = lane;
   return {.lane = lane};
+}
+
+void ResidentDecoder::observeDecodeRow(Sequence &s, uint32_t lane, uint32_t rowOffset, uint32_t tokenId) {
+  if (!interoceptionHook_) return;
+  if (!s.interoception.inThink) {
+    if (tokenId == kThink) s.interoception.inThink = true;
+    return;
+  }
+  if (tokenId == kEndThink) {
+    s.interoception.inThink = false;
+    return;
+  }
+  if (const float *row = model_.capturedStreamRow(0, lane, rowOffset)) {
+    interoceptionHook_->observeToken(s.interoception, row, tokenId, kEndThink);
+  }
+}
+
+std::string ResidentDecoder::takeInteroceptionJson(uint64_t requestId) {
+  if (!interoceptionHook_) return {};
+  auto it = sequences_.find(requestId);
+  if (it == sequences_.end()) return {};
+  auto &s = *it->second;
+  std::string json = interoceptionHook_->finalizeJson(s.interoception);
+  s.interoception.reset();
+  s.interoception.inThink = false;
+  return json;
 }
 
 void ResidentDecoder::end(uint64_t id) {
@@ -731,6 +763,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     bool sampledMtp;
     uint32_t draftMask;
     bool isLookup;
+    uint32_t rootToken;
     std::array<uint32_t, NemoChonk::maxExternalProposals> lookupTokens;
   };
   std::vector<ContinuingLane> continuing;
@@ -831,7 +864,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
     }
     batch.push_back({c.lane, submitTokens, true, item.pageTable, count, draftOptions, extCount});
     active.push_back({c.itemIndex, c.requestId, c.lane, totalProps, gpuArgmax, gpuFilter, sampledMtp,
-                      draftOptions.allowMask, extCount > 0, lookupToks});
+                      draftOptions.allowMask, extCount > 0, submitTokens[0], lookupToks});
   }
   if (!batch.empty()) {
     step->command = model_.submitBatch(batch, std::move(completion), NemoChonk::Phase::Decode);
@@ -853,6 +886,7 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
           } else {
             model_.finishStep(e.lane, true);
           }
+          observeDecodeRow(s, e.lane, 0, e.rootToken);
           continue;
         }
         r.draftedTokens = e.count;
@@ -940,6 +974,10 @@ std::unique_ptr<ModelBatchTicket> ResidentDecoder::submit(const BatchPlan &plan,
           }
         }
         if (!e.isLookup && r.failure.empty() && !r.finished) s.noteMtpAcceptance(e.count, r.acceptedDraftTokens);
+        observeDecodeRow(s, e.lane, 0, e.rootToken);
+        for (uint32_t k = 1; k <= r.acceptedDraftTokens && k < r.outputTokens.size(); ++k) {
+          observeDecodeRow(s, e.lane, k, r.outputTokens[k]);
+        }
         model_.commit(r.acceptedDraftTokens, e.lane, copyBonusLogits);
       }
     };

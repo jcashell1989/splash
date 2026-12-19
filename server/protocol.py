@@ -26,6 +26,7 @@ STATUS_SCHEMA_VERSION = 8
 # final-position logit per requested token, in request order.
 MIN_SCORE_TOKENS = 2
 MAX_SCORE_TOKENS = 255
+MAX_INTEROCEPTION_JSON_BYTES = 512 * 1024
 # A thinking budget's end holds 1 to this many tokens, and its start, where
 # the model opens the reasoning itself, at most this many.
 MAX_THINKING_END_TOKENS = 64
@@ -566,6 +567,7 @@ class DoneEvent:
     # engine's own: the SSD cache's quota, or memory a lone lane could not
     # grow past. It ends the response as its context would.
     bounded: bool = False
+    interoception_json: str = ""
 
 
 class CapacityLimit(IntEnum):
@@ -852,7 +854,10 @@ def _payload_bounds(frame_type: FrameType) -> tuple[int, int]:
                 _MASK_REQUEST.size + MAX_SIMULATION_TOKENS * 8,
             )
         case FrameType.DONE:
-            bounds = (_DONE.size, _DONE.size + MAX_SCORE_TOKENS * 4)
+            bounds = (
+                _DONE.size,
+                _DONE.size + MAX_SCORE_TOKENS * 4 + 4 + MAX_INTEROCEPTION_JSON_BYTES,
+            )
         case FrameType.ERROR:
             bounds = (_ERROR.size, _ERROR.size + MAX_ERROR_STRING_BYTES * 2)
         case FrameType.STATUS_JSON:
@@ -1575,9 +1580,51 @@ def _decode_event(frame: Frame) -> EngineEvent:
             cycles,
             logit_count,
         ) = _DONE.unpack_from(payload)
-        logits = _tail(
-            payload, _DONE.size, logit_count, "f", "option logit", request_id
-        )
+        if logit_count > MAX_SCORE_TOKENS:
+            _fatal(
+                IssueCode.FRAME_TOO_LARGE,
+                "option logit count exceeds maximum score options",
+                request_id,
+            )
+        logits_end = _DONE.size + logit_count * 4
+        if logits_end > len(payload):
+            _fatal(
+                IssueCode.INVALID_PAYLOAD_LENGTH,
+                "option logit count does not match the binary event payload",
+                request_id,
+            )
+        logit_values = array.array("f")
+        logit_values.frombytes(payload[_DONE.size:logits_end])
+        logits = tuple(logit_values)
+        interoception_json = ""
+        if logits_end < len(payload):
+            if len(payload) - logits_end < 4:
+                _fatal(
+                    IssueCode.INVALID_PAYLOAD_LENGTH,
+                    "done event trailing interoception length is truncated",
+                    request_id,
+                )
+            (intero_len,) = struct.unpack_from("<I", payload, logits_end)
+            if (
+                intero_len == 0
+                or intero_len > MAX_INTEROCEPTION_JSON_BYTES
+                or logits_end + 4 + intero_len != len(payload)
+            ):
+                _fatal(
+                    IssueCode.INVALID_PAYLOAD_LENGTH,
+                    "done event trailing interoception length does not match payload",
+                    request_id,
+                )
+            try:
+                interoception_json = payload[
+                    logits_end + 4 : logits_end + 4 + intero_len
+                ].decode("utf-8")
+            except UnicodeDecodeError:
+                _fatal(
+                    IssueCode.INVALID_PAYLOAD_LENGTH,
+                    "done event interoception payload is not valid UTF-8",
+                    request_id,
+                )
         try:
             reason = FinishReason(reason)
         except ValueError:
@@ -1606,6 +1653,7 @@ def _decode_event(frame: Frame) -> EngineEvent:
             accepted,
             cycles,
             bool(bounded),
+            interoception_json,
         )
         # Each cycle verified at least one drafted token and accepted at most all.
         if accepted > drafted or cycles > drafted or (drafted and not cycles):

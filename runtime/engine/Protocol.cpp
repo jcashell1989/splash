@@ -775,9 +775,13 @@ EncodedEvent encodePixelsRequest(const PixelsRequestEvent &event, const Protocol
 EncodedEvent encodeDone(const DoneEvent &event) {
   if (auto issue = validateDone(event))
     return failure<std::vector<uint8_t>>(std::move(*issue));
+  constexpr size_t kMaxInteroceptionJsonBytes = 512 * 1024;
+  const bool hasIntero =
+      !event.interoceptionJson.empty() && event.interoceptionJson.size() <= kMaxInteroceptionJsonBytes;
+  const size_t interoTail = hasIntero ? (sizeof(uint32_t) + event.interoceptionJson.size()) : 0;
   Writer writer =
       frameWriter(FrameType::Done,
-                  kDoneFixedBytes + event.optionLogits.size() * sizeof(float));
+                  kDoneFixedBytes + event.optionLogits.size() * sizeof(float) + interoTail);
   writer.u64(event.requestId);
   writer.u8(static_cast<uint8_t>(event.reason));
   writer.u8(event.bounded);
@@ -793,6 +797,10 @@ EncodedEvent encodeDone(const DoneEvent &event) {
   writer.u32(static_cast<uint32_t>(event.optionLogits.size()));
   for (float logit : event.optionLogits)
     writer.f32(logit);
+  if (hasIntero) {
+    writer.u32(static_cast<uint32_t>(event.interoceptionJson.size()));
+    writer.text(event.interoceptionJson);
+  }
   return success(writer.take());
 }
 
